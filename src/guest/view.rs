@@ -1,0 +1,209 @@
+//! Convert Git state into ordinary native panes without drawing or owning editor buffers.
+
+use super::*;
+use nanobug_plugin_sdk::panel::{self, *};
+
+impl State {
+    /// Complete composition keeps project tabs and the contextual host footer outside its area.
+    pub(super) fn panel(&self) -> Panel {
+        let mut panes = Vec::new();
+        let mut sections = Vec::new();
+        for (id, title, kind) in [("tags", "标签", Some(ReferenceKind::Tag)), ("local", "本地分支", Some(ReferenceKind::Local)), ("remote", "远程分支", Some(ReferenceKind::Remote)), ("commit", "提交", None)] {
+            let count = self.snapshot.as_ref().map_or(0, |snapshot| snapshot.references.iter().filter(|reference| Some(reference.kind) == kind).count());
+            let content = if id == "commit" {
+                Content::Text { document: TextDocument { id: "commit-message".into(), revision: self.draft_revision, text: self.draft.clone(), draft: true, ..Default::default() } }
+            } else {
+                let rows = self.reference_rows(id, kind.unwrap());
+                let selected = self.selected.get(id).filter(|selected| rows.iter().any(|row| &row.id == *selected)).cloned();
+                Content::List { rows, selected, on_select: Some("select".into()), on_activate: Some("enter-reference".into()) }
+            };
+            panes.push(Pane { id: id.into(), title: if id == "commit" { title.into() } else { format!("{title} ({count})") }, content,
+                on_focus: Some("section".into()), bindings: self.bindings(id) });
+            let node = if id == "commit" && self.section == "commit" {
+                panes.push(Pane { id: "commit-buttons".into(), title: String::new(), on_focus: None,
+                    content: Content::Buttons { items: vec![
+                        MenuItem { label: "提交(&C)".into(), action: "commit".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
+                        MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
+                    ] }, bindings: vec![] });
+                split(Axis::Vertical, vec![(Size::Flex(1), leaf(id)), (Size::Fixed(3), leaf("commit-buttons"))])
+            } else { leaf(id) };
+            sections.push(LayoutItem { size: if self.section == id { Size::Flex(1) } else { Size::Fixed(1) }, node });
+        }
+        let right = if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
+            Page::History => {
+                let rows = self.history.iter().map(|commit| Row { id: commit.oid.clone(), text: format!("{}    {}    {}    {}", commit.subject, commit.references, commit.author, commit.time),
+                    columns: [(&commit.subject, 5), (&commit.references, 3), (&commit.author, 2), (&commit.time, 3)].into_iter().map(|(text, weight)| ListColumn { text: text.clone(), weight }).collect(), ..Default::default() }).collect::<Vec<_>>();
+                let title = if self.history_more { "提交描述 · 引用 · 提交者 · 时间 | 更多历史: L" } else { "提交描述 · 引用 · 提交者 · 时间" };
+                panes.push(list("history", title, rows, self.selected.get("history").cloned(), "open-commit", self.bindings("history")));
+                leaf("history")
+            }
+            Page::Detail => self.detail_layout(&mut panes),
+            Page::Work => self.work_layout(&mut panes),
+            Page::Merge => self.merge_layout(&mut panes),
+            _ => {
+                panes.push(label("welcome", "Git", &self.message));
+                leaf("welcome")
+            }
+        }};
+        let right = if !self.message.is_empty() && !matches!(self.page, Page::References | Page::Work | Page::Merge) && self.prompt.is_none() {
+            panes.push(label("operation-status", "", &self.message));
+            split(Axis::Vertical, vec![(Size::Fixed(2), leaf("operation-status")), (Size::Flex(1), right)])
+        } else { right };
+        Panel {
+            id: "git".into(), revision: self.revision, closed: !self.opened,
+            layout: split(Axis::Horizontal, vec![(Size::Fixed(30), Layout::Split { axis: Axis::Vertical, children: sections }), (Size::Flex(1), right)]),
+            focus: panes.iter().any(|pane| pane.id == self.focus).then(|| self.focus.clone()),
+            focus_revision: self.focus_revision, panes,
+            hints: if self.section == "commit" { "返回: Esc | 切换窗口: Tab | 插入: i | 菜单: m".into() }
+                else { "返回: Esc | 移动: j/k | 进入: Enter/l | 菜单: m | 切换窗口: Tab | 区域: 1/2/3/4".into() },
+            menu: self.menu.clone(), on_escape: Some("escape".into()),
+            open_file: self.open_file.clone(),
+            action_locks: if self.prompt.is_none() && self.page == Page::Merge && self.merge_file.is_some() { BTreeMap::from([("merge-apply".into(), vec!["merge-result".into()]), ("merge-save-close".into(), vec!["merge-result".into()])]) } else { BTreeMap::new() },
+            locked_panes: if self.prompt.is_none() && self.page == Page::Merge && self.merge_file.is_some() && self.pending.values().any(|pending| pending.operation.get("kind").and_then(Value::as_str) == Some("save_merge_file")) { vec!["merge-result".into()] } else { vec![] },
+        }
+    }
+
+    /// A directory is its own row; only complete branch leaves can load history.
+    fn reference_rows(&self, section: &str, kind: ReferenceKind) -> Vec<Row> {
+        let mut tree = BTreeMap::<String, Row>::new();
+        for reference in self.snapshot.iter().flat_map(|snapshot| &snapshot.references).filter(|reference| reference.kind == kind) {
+            let parts: Vec<_> = if kind == ReferenceKind::Tag { vec![reference.display.as_str()] } else { reference.display.split('/').collect() };
+            let mut hidden = false;
+            for depth in 0..parts.len().saturating_sub(1) {
+                let path = parts[..=depth].join("/");
+                let id = format!("dir:{section}:{path}");
+                if !hidden {
+                    tree.entry(format!("{path}/")).or_insert_with(|| Row { id: id.clone(), text: parts[depth].into(), depth, expanded: Some(!self.collapsed.contains(&id)), ..Default::default() });
+                }
+                hidden |= self.collapsed.contains(&id);
+            }
+            if !hidden {
+                tree.insert(reference.display.clone(), Row { id: reference.name.clone(), text: parts.last().unwrap_or(&"").to_string(), depth: parts.len().saturating_sub(1), current: reference.current, ..Default::default() });
+            }
+        }
+        tree.into_values().collect()
+    }
+
+    /// A selected commit retains one summary above its changed files and comparison editors.
+    fn detail_layout(&self, panes: &mut Vec<Pane>) -> Layout {
+        let Some(detail) = &self.detail else {
+            panes.push(label("loading", "提交", &self.message));
+            return leaf("loading");
+        };
+        let base = detail.commit.parents.get(detail.parent).map(|oid| format!("父提交 {} · {}", detail.parent + 1, &oid[..oid.len().min(8)])).unwrap_or_else(|| "初始提交 · 空树基准".into());
+        panes.push(label("summary", "提交", &format!("{}    {}    {}    {}", detail.commit.subject, detail.commit.author, detail.commit.time, base)));
+        let mut tree = BTreeMap::<String, Row>::new();
+        for file in &detail.files {
+            let parts: Vec<_> = file.path.split('/').collect();
+            let mut hidden = false;
+            for depth in 0..parts.len().saturating_sub(1) {
+                let path = parts[..=depth].join("/");
+                let id = format!("history-dir:{path}");
+                if !hidden { tree.entry(format!("{path}/")).or_insert_with(|| Row { id: id.clone(), text: parts[depth].into(), depth, expanded: Some(!self.collapsed.contains(&id)), ..Default::default() }); }
+                hidden |= self.collapsed.contains(&id);
+            }
+            if !hidden { tree.insert(file.path.clone(), Row { id: file.path.clone(), text: format!("{} {}", file.status, parts.last().unwrap_or(&"")), depth: parts.len().saturating_sub(1), ..Default::default() }); }
+        }
+        let rows = tree.into_values().collect();
+        panes.push(list("files", "改动文件", rows, self.selected.get("files").cloned(), "open-file", self.bindings("files")));
+        panes.push(Pane { id: "message".into(), title: "提交完整信息".into(), on_focus: None,
+            content: Content::Text { document: TextDocument { id: format!("message:{}", detail.commit.oid), text: detail.commit.message.clone(), read_only: true, ..Default::default() } }, bindings: self.bindings("message") });
+        self.diff_panes(panes);
+        split(Axis::Vertical, vec![(Size::Fixed(3), leaf("summary")), (Size::Flex(1),
+            split(Axis::Horizontal, vec![(Size::Fixed(30), split(Axis::Vertical, vec![(Size::Flex(2), leaf("files")), (Size::Flex(1), leaf("message"))])), (Size::Flex(1), leaf("new")), (Size::Flex(1), leaf("old"))]))])
+    }
+
+    /// Spacer rows are view mappings only; both sides retain their real document line numbers.
+    pub(super) fn diff_panes(&self, panes: &mut Vec<Pane>) {
+        for (id, title, new) in [("new", "当前内容", true), ("old", "对比内容", false)] {
+            let document = if let Some(diff) = &self.diff {
+                let rows = diff.rows.iter().map(|row| if new { row.new } else { row.old }).collect();
+                let marks = diff.rows.iter().filter_map(|row| {
+                    let line = if new { row.new } else { row.old }?;
+                    let kind = match row.kind {
+                        crate::protocol::ChangeKind::Equal => return None,
+                        crate::protocol::ChangeKind::Addition => panel::ChangeKind::Added,
+                        crate::protocol::ChangeKind::Deletion => panel::ChangeKind::Deleted,
+                        crate::protocol::ChangeKind::Modification => panel::ChangeKind::Modified,
+                    };
+                    Some(LineMark { start: line, end: line + 1, kind })
+                }).collect();
+                TextDocument { id: format!("{id}:{}:{}:{}", serde_json::to_string(&diff.source).unwrap_or_default(), diff.path, diff.version), revision: 0,
+                    text: if new { diff.new.text.clone() } else { diff.old.text.clone() }, read_only: true,
+                    path: Some(diff.path.clone()), presentation: TextPresentation { gutter: if new { GutterSide::Right } else { GutterSide::Left }, rows, marks, scroll_group: Some("diff".into()) }, ..Default::default() }
+            } else { TextDocument { id: format!("empty-{id}"), read_only: true, ..Default::default() } };
+            panes.push(Pane { id: id.into(), title: title.into(), content: Content::Text { document }, on_focus: None, bindings: self.bindings(id) });
+        }
+    }
+
+    /// Numeric section keys and explicit menus are consistent across native command panes.
+    fn bindings(&self, pane: &str) -> Vec<KeyBinding> {
+        if pane == "commit" { return vec![]; }
+        if ["new", "old", "message"].contains(&pane) {
+            return vec![KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null }];
+        }
+        let mut bindings = ["tags", "local", "remote", "commit"].iter().enumerate().map(|(index, section)| KeyBinding { key: (index + 1).to_string(), action: "section".into(), argument: json!({"section":section}) }).collect::<Vec<_>>();
+        bindings.push(KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null });
+        bindings.push(KeyBinding { key: "r".into(), action: "refresh".into(), argument: Value::Null });
+        if pane == "history" {
+            bindings.push(KeyBinding { key: "L".into(), action: "more-history".into(), argument: Value::Null });
+            bindings.push(KeyBinding { key: "Click".into(), action: "open-commit".into(), argument: Value::Null });
+        }
+        if pane == "work-files" {
+            bindings.push(KeyBinding { key: "Space".into(), action: "check-file".into(), argument: Value::Null });
+            bindings.push(KeyBinding { key: "s".into(), action: "stage-file".into(), argument: Value::Null });
+        }
+        bindings
+    }
+
+    /// The working view reuses the expanded detail composition without history metadata.
+    fn work_layout(&self, panes: &mut Vec<Pane>) -> Layout {
+        let mut rows = Vec::new();
+        for (group, title, source) in [("unstaged", "未暂存", DiffSource::Unstaged), ("staged", "已暂存", DiffSource::Staged)] {
+            let files: Vec<_> = self.snapshot.iter().flat_map(|snapshot| &snapshot.files).filter(|file| file.source == source).collect();
+            rows.push(Row { id: format!("group:{group}"), text: format!("{title} ({})", files.len()), expanded: Some(!self.collapsed.contains(group)), ..Default::default() });
+            if self.collapsed.contains(group) { continue; }
+            let mut tree = BTreeMap::<String, Row>::new();
+            for file in files {
+                let parts: Vec<_> = file.path.split('/').collect();
+                let mut hidden = false;
+                for depth in 0..parts.len().saturating_sub(1) {
+                    let path = parts[..=depth].join("/");
+                    let id = format!("file-dir:{group}:{path}");
+                    if !hidden { tree.entry(format!("{path}/")).or_insert_with(|| Row { id: id.clone(), text: parts[depth].into(), depth: depth + 1, expanded: Some(!self.collapsed.contains(&id)), ..Default::default() }); }
+                    hidden |= self.collapsed.contains(&id);
+                }
+                if hidden { continue; }
+                let id = super::work::file_id(&file.source, &file.path);
+                let selected = self.selections.get(&id);
+                let suffix = selected.and_then(|selection| selection.changes.as_ref()).map(|changes| format!(" [{}处]", changes.len())).unwrap_or_default();
+                tree.insert(file.path.clone(), Row { id, text: format!("{} {}{suffix}", file.status, parts.last().unwrap_or(&"")), depth: parts.len(), checked: Some(selected.is_some()), ..Default::default() });
+            }
+            rows.extend(tree.into_values());
+        }
+        panes.push(list("work-files", "待提交改动", rows, self.selected.get("work-files").cloned(), "open-working-file", self.bindings("work-files")));
+        panes.push(label("work-status", "", &if self.message.is_empty() { format!("已选择 {} 个文件差异", self.selections.len()) } else { self.message.clone() }));
+        self.diff_panes(panes);
+        split(Axis::Vertical, vec![(Size::Fixed(2), leaf("work-status")), (Size::Flex(1), split(Axis::Horizontal,
+            vec![(Size::Fixed(30), leaf("work-files")), (Size::Flex(1), leaf("new")), (Size::Flex(1), leaf("old"))]))])
+    }
+}
+
+/// Create a leaf referencing one uniquely identified pane.
+pub(super) fn leaf(id: &str) -> Layout { Layout::Pane { id: id.into() } }
+
+/// Allocate native cells using fixed sidebar widths and flexible editor space.
+pub(super) fn split(axis: Axis, children: Vec<(Size, Layout)>) -> Layout {
+    Layout::Split { axis, children: children.into_iter().map(|(size, node)| LayoutItem { size, node }).collect() }
+}
+
+/// Non-editing text has no cursor and does not acquire input-method composition.
+pub(super) fn label(id: &str, title: &str, text: &str) -> Pane {
+    Pane { id: id.into(), title: title.into(), content: Content::Label { text: text.into() }, bindings: vec![], on_focus: None }
+}
+
+/// Common list behavior keeps cursor changes separate from activation.
+fn list(id: &str, title: &str, rows: Vec<Row>, selected: Option<String>, action: &str, bindings: Vec<KeyBinding>) -> Pane {
+    let selected = selected.filter(|selected| rows.iter().any(|row| &row.id == selected));
+    Pane { id: id.into(), title: title.into(), content: Content::List { rows, selected, on_select: Some("select".into()), on_activate: Some(action.into()) }, bindings, on_focus: None }
+}

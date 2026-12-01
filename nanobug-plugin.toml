@@ -1,0 +1,38 @@
+name = "Git"
+id = "git"
+version = "0.1.0"
+description = "Native Git history, selective commits and three-way merge resolution."
+permissions = ["read_project", "run_tool"]
+
+[engines]
+nanobug = "^0.1.1"
+
+[experiments]
+native_panel = "native-panel-2026-12-01-1"
+
+[[modules]]
+id = "git"
+wasm = "nanobug_git_plugin.wasm"
+rule = "detect.js"
+interactive = true
+
+[[commands]]
+id = "open"
+title = "Open Git panel"
+module = "git"
+key = "leader g g"
+
+[settings.git-path]
+title = "Git program"
+default = ""
+description = "Select the installed Git executable or detect it once."
+executable = { name = "git", version_args = ["--version"], version_prefix = "git version " }
+
+[tools.git]
+path_setting = "git-path"
+
+[tools.git-helper]
+executable = "nanobug-git-helper.exe"
+
+[translations.zh-CN]
+description = "原生 Git 历史、选择性提交与三栏合并冲突处理。"

@@ -1,0 +1,31 @@
+[package]
+name = "nanobug-git-plugin"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "nanobug-git-helper"
+path = "src/bin/helper.rs"
+
+[dependencies]
+nanobug-plugin-sdk = { path = "../nanobug/plugins/sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = "2.7"
+toml = "0.8.23"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+anyhow = "1"
+tempfile = "3"
+sha2 = "0.10"
+
+[dev-dependencies]
+zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[profile.release]
+opt-level = 3
+strip = true
