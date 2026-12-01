@@ -27,7 +27,8 @@ impl State {
                     ] }, bindings: vec![] });
                 split(Axis::Vertical, vec![(Size::Flex(1), leaf(id)), (Size::Fixed(3), leaf("commit-buttons"))])
             } else { leaf(id) };
-            sections.push(LayoutItem { size: if self.section == id { Size::Flex(1) } else { Size::Fixed(1) }, node });
+            // Keep both border rows when collapsed, leaving the native content area at zero height.
+            sections.push(LayoutItem { size: if self.section == id { Size::Flex(1) } else { Size::Fixed(2) }, node });
         }
         let right = if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
             Page::History | Page::Detail => self.history_layout(&mut panes),
