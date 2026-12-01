@@ -90,5 +90,51 @@ fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
     assert!(state.menu.is_none());
     let followup = deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail }, None).unwrap();
     assert_eq!(followup, json!({"kind":"diff","path":"file.txt","source":{"kind":"history","commit":"merge","parent":1}}));
-    assert!(state.panel().panes.iter().any(|pane| matches!(&pane.content, Content::Label { text } if text.contains("父提交 2 · second-p"))));
+    assert!(state.panel().panes.iter().any(|pane| pane.id == "old" && pane.title.contains("父提交 2 · second-p")));
+}
+
+/// The wire presentation must keep the selected historical row above an inner detail window.
+#[test]
+fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection() {
+    let commit = Commit { oid: "chosen".into(), subject: "Selected change".into(),
+        message: "Selected change\n\nFull explanation".into(), author: "Author".into(),
+        time: "2026-12-02T08:00:00+08:00".into(), references: "HEAD -> main".into(),
+        parents: vec!["parent".into()] };
+    let mut state = State { opened: true, page: Page::History, focus: "history".into(),
+        history: vec![commit.clone()], message: String::new(), ..State::default() };
+    state.selected.insert("history".into(), commit.oid.clone());
+    let opened = state.handle(input(PluginEvent::Ui { action: "open-commit".into(),
+        argument: json!({"pane":"history", "id":commit.oid}) }, ""));
+    let panel = opened.surface.unwrap().panel.unwrap();
+    assert_eq!(panel.focus.as_deref(), Some("history-summary"), "loading must focus a visible pane so Escape remains available");
+    let wire = serde_json::to_value(&panel.layout).unwrap();
+    let outer = &wire["children"][1]["node"];
+    assert_eq!(outer["type"], "frame", "opening a commit must retain the enclosing history window, including while loading");
+    assert_eq!(outer["title"], "提交历史");
+    assert_eq!(outer["child"]["children"][0]["node"]["id"], "history-summary");
+    assert_eq!(outer["child"]["children"][1]["node"]["type"], "frame");
+    assert_eq!(outer["child"]["children"][1]["node"]["title"], "提交详情");
+    let summary = panel.panes.iter().find(|pane| pane.id == "history-summary").unwrap();
+    let summary = serde_json::to_value(&summary.content).unwrap();
+    assert_eq!(summary["header"].as_array().unwrap().len(), 4);
+    assert_eq!(summary["rows"][0]["columns"][0]["text"], commit.subject);
+    assert_eq!(summary["rows"][0]["columns"][1]["text"], commit.references);
+    assert_eq!(summary["rows"][0]["columns"][2]["text"], commit.author);
+    assert_eq!(summary["rows"][0]["columns"][3]["text"], commit.time);
+    let detail = CommitDetail { commit, parent: 0,
+        files: vec![ChangedFile { path: "src/file.rs".into(), status: "M".into() }] };
+    state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"history-summary"}) }, ""));
+    deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail: detail.clone() }, None);
+    assert_eq!(state.panel().focus.as_deref(), Some("history"), "a late detail result must not reopen or steal the collapsed history focus");
+    state.handle(input(PluginEvent::Ui { action:"open-commit".into(), argument:json!({"pane":"history","id":"chosen"}) }, ""));
+    deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail }, None);
+    assert_eq!(state.panel().focus.as_deref(), Some("files"));
+    state.panel().validate().unwrap();
+    let collapsed = state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"files"}) }, ""));
+    let panel = collapsed.surface.unwrap().panel.unwrap();
+    assert_eq!(panel.focus.as_deref(), Some("history"));
+    assert!(!panel.closed);
+    let history = panel.panes.iter().find(|pane| pane.id == "history").unwrap();
+    assert!(matches!(&history.content, Content::List { selected: Some(id), .. } if id == "chosen"));
+    assert!(!panel.panes.iter().any(|pane| pane.id == "history-summary"));
 }

@@ -65,7 +65,7 @@ impl State {
     pub(super) fn merge_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let merge = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref());
         let rows = merge.into_iter().flat_map(|merge| &merge.conflicts).map(|path| Row { id: path.clone(), text: path.clone(), ..Default::default() }).collect();
-        panes.push(Pane { id: "conflicts".into(), title: "冲突文件".into(), on_focus: None, bindings: vec![], content: Content::List { rows, selected: None, on_select: Some("select".into()), on_activate: Some("merge-open".into()) } });
+        panes.push(Pane { id: "conflicts".into(), title: "冲突文件".into(), on_focus: None, bindings: vec![], content: Content::List { rows, header: vec![], selected: None, on_select: Some("select".into()), on_activate: Some("merge-open".into()) } });
         let mut columns = vec![(Size::Fixed(24), leaf("conflicts"))];
         if let Some(file) = &self.merge_file {
             for (id, title, text, editable) in [("merge-current", "当前版本", &file.current.text, false), ("merge-result", "合并结果", &file.result, true), ("merge-incoming", "合入版本", &file.incoming.text, false)] {

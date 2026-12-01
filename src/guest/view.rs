@@ -15,7 +15,7 @@ impl State {
             } else {
                 let rows = self.reference_rows(id, kind.unwrap());
                 let selected = self.selected.get(id).filter(|selected| rows.iter().any(|row| &row.id == *selected)).cloned();
-                Content::List { rows, selected, on_select: Some("select".into()), on_activate: Some("enter-reference".into()) }
+                Content::List { rows, header: vec![], selected, on_select: Some("select".into()), on_activate: Some("enter-reference".into()) }
             };
             panes.push(Pane { id: id.into(), title: if id == "commit" { title.into() } else { format!("{title} ({count})") }, content,
                 on_focus: Some("section".into()), bindings: self.bindings(id) });
@@ -30,14 +30,7 @@ impl State {
             sections.push(LayoutItem { size: if self.section == id { Size::Flex(1) } else { Size::Fixed(1) }, node });
         }
         let right = if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
-            Page::History => {
-                let rows = self.history.iter().map(|commit| Row { id: commit.oid.clone(), text: format!("{}    {}    {}    {}", commit.subject, commit.references, commit.author, commit.time),
-                    columns: [(&commit.subject, 5), (&commit.references, 3), (&commit.author, 2), (&commit.time, 3)].into_iter().map(|(text, weight)| ListColumn { text: text.clone(), weight }).collect(), ..Default::default() }).collect::<Vec<_>>();
-                let title = if self.history_more { "提交描述 · 引用 · 提交者 · 时间 | 更多历史: L" } else { "提交描述 · 引用 · 提交者 · 时间" };
-                panes.push(list("history", title, rows, self.selected.get("history").cloned(), "open-commit", self.bindings("history")));
-                leaf("history")
-            }
-            Page::Detail => self.detail_layout(&mut panes),
+            Page::History | Page::Detail => self.history_layout(&mut panes),
             Page::Work => self.work_layout(&mut panes),
             Page::Merge => self.merge_layout(&mut panes),
             _ => {
@@ -45,17 +38,13 @@ impl State {
                 leaf("welcome")
             }
         }};
-        let right = if !self.message.is_empty() && !matches!(self.page, Page::References | Page::Work | Page::Merge) && self.prompt.is_none() {
-            panes.push(label("operation-status", "", &self.message));
-            split(Axis::Vertical, vec![(Size::Fixed(2), leaf("operation-status")), (Size::Flex(1), right)])
-        } else { right };
         Panel {
             id: "git".into(), revision: self.revision, closed: !self.opened,
             layout: split(Axis::Horizontal, vec![(Size::Fixed(30), Layout::Split { axis: Axis::Vertical, children: sections }), (Size::Flex(1), right)]),
             focus: panes.iter().any(|pane| pane.id == self.focus).then(|| self.focus.clone()),
             focus_revision: self.focus_revision, panes,
             hints: if self.section == "commit" { "返回: Esc | 切换窗口: Tab | 插入: i | 菜单: m".into() }
-                else { "返回: Esc | 移动: j/k | 进入: Enter/l | 菜单: m | 切换窗口: Tab | 区域: 1/2/3/4".into() },
+                else { format!("返回: Esc | 移动: j/k | 进入: Enter/l | 菜单: m | 切换窗口: Tab | 区域: 1/2/3/4{}", if self.page == Page::History && self.history_more { " | 更多历史: L" } else { "" }) },
             menu: self.menu.clone(), on_escape: Some("escape".into()),
             open_file: self.open_file.clone(),
             action_locks: if self.prompt.is_none() && self.page == Page::Merge && self.merge_file.is_some() { BTreeMap::from([("merge-apply".into(), vec!["merge-result".into()]), ("merge-save-close".into(), vec!["merge-result".into()])]) } else { BTreeMap::new() },
@@ -84,14 +73,44 @@ impl State {
         tree.into_values().collect()
     }
 
-    /// A selected commit retains one summary above its changed files and comparison editors.
+    /// Keep the history frame and table columns stable while one commit expands inside it.
+    fn history_layout(&self, panes: &mut Vec<Pane>) -> Layout {
+        let header = ["提交描述", "标签", "提交者", "提交时间"].into_iter().zip([5, 3, 2, 3])
+            .map(|(text, weight)| ListColumn { text: text.into(), weight }).collect();
+        let content = if self.page == Page::Detail {
+            let commit = self.selected.get("history").and_then(|id| self.history.iter().find(|commit| &commit.oid == id))
+                .or_else(|| self.detail.as_ref().map(|detail| &detail.commit));
+            // A separate summary pane leaves the hidden history viewport untouched for Escape.
+            panes.push(Pane { id: "history-summary".into(), title: String::new(),
+                content: Content::List { rows: commit.map(commit_row).into_iter().collect(), header,
+                    selected: commit.map(|commit| commit.oid.clone()), on_select: None, on_activate: None },
+                on_focus: None, bindings: self.bindings("history-summary") });
+            let details = self.detail_layout(panes);
+            split(Axis::Vertical, vec![(Size::Fixed(2), inline("history-summary")), (Size::Flex(1), details)])
+        } else {
+            let mut history = list("history", "", self.history.iter().map(commit_row).collect(),
+                self.selected.get("history").cloned(), "open-commit", self.bindings("history"));
+            if let Content::List { header: columns, .. } = &mut history.content { *columns = header; }
+            panes.push(history);
+            self.with_status(panes, inline("history"))
+        };
+        frame("提交历史", content)
+    }
+
+    /// Publish asynchronous status inside its owning window without moving the outer frame.
+    fn with_status(&self, panes: &mut Vec<Pane>, content: Layout) -> Layout {
+        if self.message.is_empty() { return content; }
+        panes.push(label("operation-status", "", &self.message));
+        split(Axis::Vertical, vec![(Size::Fixed(2), inline("operation-status")), (Size::Flex(1), content)])
+    }
+
+    /// Nest the file/message column and equal comparison panes below the selected history row.
     fn detail_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let Some(detail) = &self.detail else {
             panes.push(label("loading", "提交", &self.message));
-            return leaf("loading");
+            return frame("提交详情", inline("loading"));
         };
         let base = detail.commit.parents.get(detail.parent).map(|oid| format!("父提交 {} · {}", detail.parent + 1, &oid[..oid.len().min(8)])).unwrap_or_else(|| "初始提交 · 空树基准".into());
-        panes.push(label("summary", "提交", &format!("{}    {}    {}    {}", detail.commit.subject, detail.commit.author, detail.commit.time, base)));
         let mut tree = BTreeMap::<String, Row>::new();
         for file in &detail.files {
             let parts: Vec<_> = file.path.split('/').collect();
@@ -109,8 +128,14 @@ impl State {
         panes.push(Pane { id: "message".into(), title: "提交完整信息".into(), on_focus: None,
             content: Content::Text { document: TextDocument { id: format!("message:{}", detail.commit.oid), text: detail.commit.message.clone(), read_only: true, ..Default::default() } }, bindings: self.bindings("message") });
         self.diff_panes(panes);
-        split(Axis::Vertical, vec![(Size::Fixed(3), leaf("summary")), (Size::Flex(1),
-            split(Axis::Horizontal, vec![(Size::Fixed(30), split(Axis::Vertical, vec![(Size::Flex(2), leaf("files")), (Size::Flex(1), leaf("message"))])), (Size::Flex(1), leaf("new")), (Size::Flex(1), leaf("old"))]))])
+        for pane in panes.iter_mut() {
+            if pane.id == "new" { pane.title = "当前提交文件".into(); }
+            if pane.id == "old" { pane.title = base.clone(); }
+        }
+        let content = split(Axis::Horizontal, vec![(Size::Flex(1), split(Axis::Vertical,
+            vec![(Size::Flex(2), leaf("files")), (Size::Flex(1), leaf("message"))])),
+            (Size::Flex(2), leaf("new")), (Size::Flex(2), leaf("old"))]);
+        frame("提交详情", self.with_status(panes, content))
     }
 
     /// Spacer rows are view mappings only; both sides retain their real document line numbers.
@@ -192,6 +217,19 @@ impl State {
 /// Create a leaf referencing one uniquely identified pane.
 pub(super) fn leaf(id: &str) -> Layout { Layout::Pane { id: id.into() } }
 
+/// Present a component directly inside its owning frame rather than adding another pane border.
+fn inline(id: &str) -> Layout { Layout::Inline { id: id.into() } }
+
+/// The ordinary native frame owns the border and inner spacing for its child layout.
+fn frame(title: &str, child: Layout) -> Layout { Layout::Frame { title: title.into(), child: Box::new(child) } }
+
+/// Use the same weighted columns for a history row and its expanded summary.
+fn commit_row(commit: &Commit) -> Row {
+    Row { id: commit.oid.clone(), text: format!("{}    {}    {}    {}", commit.subject, commit.references, commit.author, commit.time),
+        columns: [(&commit.subject, 5), (&commit.references, 3), (&commit.author, 2), (&commit.time, 3)]
+            .into_iter().map(|(text, weight)| ListColumn { text: text.clone(), weight }).collect(), ..Default::default() }
+}
+
 /// Allocate native cells using fixed sidebar widths and flexible editor space.
 pub(super) fn split(axis: Axis, children: Vec<(Size, Layout)>) -> Layout {
     Layout::Split { axis, children: children.into_iter().map(|(size, node)| LayoutItem { size, node }).collect() }
@@ -205,5 +243,5 @@ pub(super) fn label(id: &str, title: &str, text: &str) -> Pane {
 /// Common list behavior keeps cursor changes separate from activation.
 fn list(id: &str, title: &str, rows: Vec<Row>, selected: Option<String>, action: &str, bindings: Vec<KeyBinding>) -> Pane {
     let selected = selected.filter(|selected| rows.iter().any(|row| &row.id == selected));
-    Pane { id: id.into(), title: title.into(), content: Content::List { rows, selected, on_select: Some("select".into()), on_activate: Some(action.into()) }, bindings, on_focus: None }
+    Pane { id: id.into(), title: title.into(), content: Content::List { rows, header: vec![], selected, on_select: Some("select".into()), on_activate: Some(action.into()) }, bindings, on_focus: None }
 }

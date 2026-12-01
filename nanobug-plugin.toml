@@ -1,6 +1,6 @@
 name = "Git"
 id = "git"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native Git history, selective commits and three-way merge resolution."
 permissions = ["read_project", "run_tool"]
 
@@ -8,7 +8,7 @@ permissions = ["read_project", "run_tool"]
 nanobug = "^0.1.1"
 
 [experiments]
-native_panel = "native-panel-2026-12-01-1"
+native_panel = "native-panel-2026-12-01-2"
 
 [[modules]]
 id = "git"

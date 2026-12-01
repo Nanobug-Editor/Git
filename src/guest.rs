@@ -196,7 +196,8 @@ impl State {
             "open-commit" if !row.is_empty() => {
                 self.selected.insert("history".into(), row.clone());
                 self.detail = None; self.diff = None;
-                self.page = Page::Detail; self.focus("files");
+                // The selected row exists immediately; files arrive with the asynchronous detail.
+                self.page = Page::Detail; self.focus("history-summary");
                 return Some(json!({"kind":"commit_detail","commit":row,"parent":0}));
             }
             "open-file" if !row.is_empty() => {
@@ -286,6 +287,7 @@ impl State {
                 let path = self.diff.take().map(|diff| diff.path).filter(|path| detail.files.iter().any(|file| &file.path == path));
                 let next = path.map(|path| json!({"kind":"diff","path":path,"source":{"kind":"history","commit":detail.commit.oid,"parent":detail.parent}}));
                 self.detail = Some(detail); self.message.clear();
+                if self.page == Page::Detail && self.focus == "history-summary" { self.focus("files"); }
                 if next.is_some() { return next; }
             }
             Ok(Reply::Diff { diff }) => { self.diff = Some(diff); self.message.clear(); self.focus("new"); }
