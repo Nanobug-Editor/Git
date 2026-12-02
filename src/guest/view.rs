@@ -112,19 +112,11 @@ impl State {
             return frame("提交详情", inline("loading"));
         };
         let base = detail.commit.parents.get(detail.parent).map(|oid| format!("父提交 {} · {}", detail.parent + 1, &oid[..oid.len().min(8)])).unwrap_or_else(|| "初始提交 · 空树基准".into());
-        let mut tree = BTreeMap::<String, Row>::new();
-        for file in &detail.files {
-            let parts: Vec<_> = file.path.split('/').collect();
-            let mut hidden = false;
-            for depth in 0..parts.len().saturating_sub(1) {
-                let path = parts[..=depth].join("/");
-                let id = format!("history-dir:{path}");
-                if !hidden { tree.entry(format!("{path}/")).or_insert_with(|| Row { id: id.clone(), text: parts[depth].into(), depth, expanded: Some(!self.collapsed.contains(&id)), ..Default::default() }); }
-                hidden |= self.collapsed.contains(&id);
-            }
-            if !hidden { tree.insert(file.path.clone(), Row { id: file.path.clone(), text: format!("{} {}", file.status, parts.last().unwrap_or(&"")), depth: parts.len().saturating_sub(1), ..Default::default() }); }
-        }
-        let rows = tree.into_values().collect();
+        let rows = file_tree_rows(
+            detail.files.iter().map(|file| (file.path.as_str(), file.status.as_str())).collect(),
+            "history-dir:", 0, &self.collapsed,
+            |path, status, depth| Row { id: path.into(), depth, file: Some(FileRow { path: path.into(), decoration: status.into() }), ..Default::default() },
+        );
         panes.push(list("files", "改动文件", rows, self.selected.get("files").cloned(), "open-file", self.bindings("files")));
         panes.push(Pane { id: "message".into(), title: "提交完整信息".into(), on_focus: None,
             content: Content::Text { document: TextDocument { id: format!("message:{}", detail.commit.oid), text: detail.commit.message.clone(), read_only: true, ..Default::default() } }, bindings: self.bindings("message") });
@@ -189,29 +181,96 @@ impl State {
             let files: Vec<_> = self.snapshot.iter().flat_map(|snapshot| &snapshot.files).filter(|file| file.source == source).collect();
             rows.push(Row { id: format!("group:{group}"), text: format!("{title} ({})", files.len()), expanded: Some(!self.collapsed.contains(group)), ..Default::default() });
             if self.collapsed.contains(group) { continue; }
-            let mut tree = BTreeMap::<String, Row>::new();
-            for file in files {
-                let parts: Vec<_> = file.path.split('/').collect();
-                let mut hidden = false;
-                for depth in 0..parts.len().saturating_sub(1) {
-                    let path = parts[..=depth].join("/");
-                    let id = format!("file-dir:{group}:{path}");
-                    if !hidden { tree.entry(format!("{path}/")).or_insert_with(|| Row { id: id.clone(), text: parts[depth].into(), depth: depth + 1, expanded: Some(!self.collapsed.contains(&id)), ..Default::default() }); }
-                    hidden |= self.collapsed.contains(&id);
-                }
-                if hidden { continue; }
-                let id = super::work::file_id(&file.source, &file.path);
+            rows.extend(file_tree_rows(
+                files.iter().map(|file| (file.path.as_str(), file.status.as_str())).collect(),
+                &format!("file-dir:{group}:"), 1, &self.collapsed,
+                |path, status, depth| {
+                let id = super::work::file_id(&source, path);
                 let selected = self.selections.get(&id);
                 let suffix = selected.and_then(|selection| selection.changes.as_ref()).map(|changes| format!(" [{}处]", changes.len())).unwrap_or_default();
-                tree.insert(file.path.clone(), Row { id, text: format!("{} {}{suffix}", file.status, parts.last().unwrap_or(&"")), depth: parts.len(), checked: Some(selected.is_some()), ..Default::default() });
-            }
-            rows.extend(tree.into_values());
+                Row { id, depth, checked: Some(selected.is_some()), file: Some(FileRow { path: path.into(), decoration: format!("{status}{suffix}") }), ..Default::default() }
+                },
+            ));
         }
         panes.push(list("work-files", "待提交改动", rows, self.selected.get("work-files").cloned(), "open-working-file", self.bindings("work-files")));
         panes.push(label("work-status", "", &if self.message.is_empty() { format!("已选择 {} 个文件差异", self.selections.len()) } else { self.message.clone() }));
         self.diff_panes(panes);
         split(Axis::Vertical, vec![(Size::Fixed(2), leaf("work-status")), (Size::Flex(1), split(Axis::Horizontal,
             vec![(Size::Fixed(30), leaf("work-files")), (Size::Flex(1), leaf("new")), (Size::Flex(1), leaf("old"))]))])
+    }
+}
+
+/// Emit visible paths in lexical preorder, building shared directory rows only once.
+/// `directory_prefix` preserves callback identities, and `base_depth` leaves room for group headings.
+/// The caller supplies leaf metadata through `leaf`; `collapsed` controls both directory visibility and descendants.
+fn file_tree_rows(
+    mut files: Vec<(&str, &str)>,
+    directory_prefix: &str,
+    base_depth: usize,
+    collapsed: &BTreeSet<String>,
+    mut leaf: impl FnMut(&str, &str, usize) -> Row,
+) -> Vec<Row> {
+    files.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    let mut rows = Vec::with_capacity(files.len());
+    let mut ancestors: Vec<(&str, bool)> = Vec::new();
+    for (path, status) in files {
+        let mut depth = 0;
+        let mut hidden = false;
+        for (slash, _) in path.match_indices('/') {
+            let directory = &path[..slash];
+            let expanded = if let Some((previous, expanded)) = ancestors.get(depth)
+                && *previous == directory {
+                *expanded
+            } else {
+                ancestors.truncate(depth);
+                let id = format!("{directory_prefix}{directory}");
+                let expanded = !collapsed.contains(&id);
+                ancestors.push((directory, expanded));
+                rows.push(Row { id, depth: base_depth + depth, expanded: Some(expanded),
+                    file: Some(FileRow { path: directory.into(), decoration: String::new() }), ..Default::default() });
+                expanded
+            };
+            depth += 1;
+            if !expanded { hidden = true; break; }
+        }
+        ancestors.truncate(depth);
+        if !hidden { rows.push(leaf(path, status, base_depth + depth)); }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod file_tree_tests {
+    use super::*;
+
+    /// Sorting files must retain the old directory/leaf order and hide only collapsed descendants.
+    #[test]
+    fn lexical_tree_preserves_sibling_names_collapsed_directories_and_unicode() {
+        let files = [("a0.rs", "M"), ("a/x.rs", "M"), ("a.txt", "M"),
+            ("目录/子目录/中文.rs", "A"), ("a/nested/b.rs", "M")];
+        for base_depth in [0, 1] {
+            for collapsed in [false, true] {
+                let collapsed_ids = if collapsed {
+                    BTreeSet::from(["dir:a".into(), "dir:目录/子目录".into()])
+                } else { BTreeSet::new() };
+                let rows = file_tree_rows(files.to_vec(), "dir:", base_depth, &collapsed_ids,
+                    |path, status, depth| Row { id: path.into(), depth,
+                        file: Some(FileRow { path: path.into(), decoration: status.into() }), ..Default::default() });
+                let expected = if collapsed {
+                    vec![("a.txt", 0), ("dir:a", 0), ("a0.rs", 0), ("dir:目录", 0), ("dir:目录/子目录", 1)]
+                } else {
+                    vec![("a.txt", 0), ("dir:a", 0), ("dir:a/nested", 1), ("a/nested/b.rs", 2),
+                        ("a/x.rs", 1), ("a0.rs", 0), ("dir:目录", 0), ("dir:目录/子目录", 1), ("目录/子目录/中文.rs", 2)]
+                };
+                assert_eq!(rows.iter().map(|row| (row.id.as_str(), row.depth)).collect::<Vec<_>>(),
+                    expected.into_iter().map(|(id, depth)| (id, depth + base_depth)).collect::<Vec<_>>());
+                for row in &rows {
+                    assert_eq!(row.expanded, row.id.starts_with("dir:").then(|| !collapsed_ids.contains(&row.id)));
+                    assert_eq!(row.file.as_ref().unwrap().path, row.id.strip_prefix("dir:").unwrap_or(&row.id));
+                    assert!(row.text.is_empty(), "semantic paths supply the displayed filename");
+                }
+            }
+        }
     }
 }
 
