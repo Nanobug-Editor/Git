@@ -121,7 +121,7 @@ fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
 fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection() {
     let commit = Commit { oid: "chosen".into(), subject: "Selected change".into(),
         message: "Selected change\n\nFull explanation".into(), author: "Author".into(),
-        time: "2026-12-02T08:00:00+08:00".into(), references: "HEAD -> main".into(),
+        time: "2026-12-02 08:00:00".into(), references: "HEAD -> main".into(),
         parents: vec!["parent".into()] };
     let mut state = State { opened: true, page: Page::History, focus: "history".into(),
         history: vec![commit.clone()], message: String::new(), ..State::default() };

@@ -365,7 +365,7 @@ pub struct Commit {
     pub message: String,
     /// Display author.
     pub author: String,
-    /// ISO timestamp supplied by Git.
+    /// Author time formatted by Git as YYYY-MM-DD HH:mm:ss in the commit's original timezone.
     pub time: String,
     /// Reference decorations returned by Git.
     pub references: String,

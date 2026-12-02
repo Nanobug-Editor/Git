@@ -107,8 +107,14 @@ fn history_and_diff_use_the_selected_commits_true_parent() {
     .unwrap();
     git(
         folder.path(),
-        &["commit", "-am", "second\n\ncomplete message"],
+        &[
+            "commit",
+            "--date=2026-12-02T01:02:03-07:00",
+            "-am",
+            "second\n\ncomplete message",
+        ],
     );
+    git(folder.path(), &["config", "log.date", "relative"]);
     let oid = git(folder.path(), &["rev-parse", "HEAD"]);
     let Reply::History { commits, more } = request(
         folder.path(),
@@ -125,6 +131,7 @@ fn history_and_diff_use_the_selected_commits_true_parent() {
     assert!(more);
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].parents, vec![parent]);
+    assert_eq!(commits[0].time, "2026-12-02 01:02:03");
     let Reply::CommitDetail { detail } = request(
         folder.path(),
         Operation::CommitDetail {
@@ -137,6 +144,7 @@ fn history_and_diff_use_the_selected_commits_true_parent() {
         panic!("detail")
     };
     assert!(detail.commit.message.contains("complete message"));
+    assert_eq!(detail.commit.time, "2026-12-02 01:02:03");
     assert_eq!(detail.files[0].path, "中文 file.txt");
     let Reply::Diff { diff } = request(
         folder.path(),

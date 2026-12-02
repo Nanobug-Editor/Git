@@ -1,6 +1,6 @@
 name = "Git"
 id = "git"
-version = "0.1.4"
+version = "0.1.5"
 description = "Native Git history, selective commits and three-way merge resolution."
 permissions = ["read_project", "run_tool"]
 
