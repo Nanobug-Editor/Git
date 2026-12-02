@@ -15,6 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut archive = ZipWriter::new(File::create(&output)?);
     for (name, source) in [
         ("nanobug-plugin.toml", root.join("nanobug-plugin.toml")),
+        ("keymaps.toml", root.join("keymaps.toml")),
         ("detect.js", root.join("detect.js")),
         (
             "nanobug_git_plugin.wasm",

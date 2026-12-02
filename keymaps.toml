@@ -1,0 +1,11 @@
+version = 1
+
+[[groups]]
+keys = "<leader>g"
+title = "Git"
+
+[[bindings]]
+keys = "<leader>gg"
+command = "open"
+title = "Open Git panel"
+translations = { zh-CN = "打开 Git 面板" }
