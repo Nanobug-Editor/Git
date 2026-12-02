@@ -147,7 +147,14 @@ impl State {
                         crate::protocol::ChangeKind::Modification => panel::ChangeKind::Modified,
                     };
                     Some(LineMark { start: line, end: line + 1, kind })
-                }).collect();
+                }).fold(Vec::<LineMark>::new(), |mut marks, mark| {
+                    // Native marks support ranges: avoid republishing one object per colored line.
+                    if let Some(last) = marks.last_mut().filter(|last| last.end == mark.start
+                        && std::mem::discriminant(&last.kind) == std::mem::discriminant(&mark.kind)) {
+                        last.end = mark.end;
+                    } else { marks.push(mark); }
+                    marks
+                });
                 TextDocument { id: format!("{id}:{}:{}:{}", serde_json::to_string(&diff.source).unwrap_or_default(), diff.path, diff.version), revision: 0,
                     text: if new { diff.new.text.clone() } else { diff.old.text.clone() }, read_only: true,
                     path: Some(diff.path.clone()), presentation: TextPresentation { gutter: if new { GutterSide::Right } else { GutterSide::Left }, rows, marks, scroll_group: Some("diff".into()) }, ..Default::default() }

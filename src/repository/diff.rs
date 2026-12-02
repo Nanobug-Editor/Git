@@ -9,17 +9,32 @@ use std::path::{Component, Path, PathBuf};
 /// Read the requested old/new pair and attach a freshness fingerprint for selections.
 pub(super) fn read(git: &Git, source: DiffSource, path: &str) -> Result<FileDiff, Failure> {
     checked_path(git, path)?;
-    let (old, new) = match &source {
+    let (old, new, version) = match &source {
         DiffSource::History { commit, parent } => {
-            let detail = history::detail(git, commit, *parent)?;
-            let old = match detail.commit.parents.get(*parent) {
+            let (oid, baseline) = history::pair(git, commit, *parent)?;
+            let old = match &baseline {
                 Some(parent) => tree(git, parent, path)?,
                 None => absent(),
             };
-            (old, tree(git, &detail.commit.oid, path)?)
+            // Historical sources are immutable; pending work cannot invalidate their display.
+            let mut hash = Sha256::new();
+            hash.update(oid.as_bytes());
+            hash.update([0]);
+            hash.update(baseline.as_deref().unwrap_or("").as_bytes());
+            hash.update([0]);
+            hash.update(path.as_bytes());
+            (
+                old,
+                tree(git, &oid, path)?,
+                format!("{:x}", hash.finalize()),
+            )
         }
-        DiffSource::Staged => (head(git, path)?, index(git, path)?),
-        DiffSource::Unstaged => (index(git, path)?, worktree(git, path)?),
+        DiffSource::Staged => (head(git, path)?, index(git, path)?, fingerprint(git, path)?),
+        DiffSource::Unstaged => (
+            index(git, path)?,
+            worktree(git, path)?,
+            fingerprint(git, path)?,
+        ),
     };
     let (rows, changes) = align(&old.text, &new.text);
     Ok(FileDiff {
@@ -27,7 +42,7 @@ pub(super) fn read(git: &Git, source: DiffSource, path: &str) -> Result<FileDiff
         source,
         new,
         old,
-        version: fingerprint(git, path)?,
+        version,
         rows,
         changes,
     })

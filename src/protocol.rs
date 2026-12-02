@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+mod decode;
+
 /// The selected local executable and one project-scoped operation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -144,7 +146,7 @@ pub struct Response {
 }
 
 /// Results consumed by the guest state machine.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
     /// A write is known to have completed, but a complete refreshed view is unavailable.
@@ -354,14 +356,14 @@ pub enum ReferenceKind {
     Tag,
 }
 
-/// Summary plus complete message and true parents; a list neighbor is never a diff base.
+/// Summary and true parents; detail requests additionally load the complete commit message.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Commit {
     /// Stable object ID.
     pub oid: String,
     /// Subject shown in the history list.
     pub subject: String,
-    /// Full body shown under the changed-file tree.
+    /// Full body shown under the changed-file tree; empty in history-list summaries.
     pub message: String,
     /// Display author.
     pub author: String,
@@ -427,7 +429,7 @@ pub struct FileDiff {
     pub new: TextVersion,
     /// Old content on the right.
     pub old: TextVersion,
-    /// Fingerprint of HEAD, index and worktree versions used to invalidate selections.
+    /// Pending selections fingerprint HEAD/index/worktree; history identifies immutable object pairs.
     pub version: String,
     /// Visual rows, with no fake line numbers for missing source rows.
     pub rows: Vec<DiffRow>,

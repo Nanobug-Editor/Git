@@ -10,9 +10,8 @@ pub(super) fn history(
     skip: usize,
     limit: usize,
 ) -> Result<Reply, Failure> {
-    let commit = git.commit(reference)?;
     let limit = limit.clamp(1, 100);
-    let commits = log(git, &commit, skip, limit + 1)?;
+    let commits = log(git, reference, skip, limit + 1, false)?;
     let more = commits.len() > limit;
     Ok(Reply::History {
         commits: commits.into_iter().take(limit).collect(),
@@ -20,17 +19,30 @@ pub(super) fn history(
     })
 }
 
-/// Parse NUL-separated fields rather than splitting paths or messages on whitespace.
-fn log(git: &Git, commit: &str, skip: usize, limit: usize) -> Result<Vec<Commit>, Failure> {
+/// Resolve the reference and fetch metadata in one process; full messages belong to detail views.
+fn log(
+    git: &Git,
+    reference: &str,
+    skip: usize,
+    limit: usize,
+    full_message: bool,
+) -> Result<Vec<Commit>, Failure> {
+    let revision = single_revision(reference)?;
+    let format = if full_message {
+        "--format=%H%x00%s%x00%B%x00%an%x00%ad%x00%D%x00%P"
+    } else {
+        "--format=%H%x00%s%x00%x00%an%x00%ad%x00%D%x00%P"
+    };
     let output = git.text(&[
         "log",
         "-z",
         "--no-show-signature",
         "--date=format:%Y-%m-%d %H:%M:%S",
-        "--format=%H%x00%s%x00%B%x00%an%x00%ad%x00%D%x00%P",
+        format,
         &format!("--skip={skip}"),
         &format!("--max-count={limit}"),
-        commit,
+        "--end-of-options",
+        &revision,
         "--",
     ])?;
     let fields: Vec<_> = output.split('\0').collect();
@@ -57,11 +69,11 @@ fn log(git: &Git, commit: &str, skip: usize, limit: usize) -> Result<Vec<Commit>
 
 /// Fetch full commit metadata and compare with its selected true parent.
 pub(super) fn detail(git: &Git, reference: &str, parent: usize) -> Result<CommitDetail, Failure> {
-    let oid = git.commit(reference)?;
-    let commit = log(git, &oid, 0, 1)?
+    let commit = log(git, reference, 0, 1, true)?
         .into_iter()
         .next()
         .ok_or_else(|| failure("提交不存在"))?;
+    let oid = &commit.oid;
     let mut args = vec![
         "diff-tree",
         "--no-commit-id",
@@ -89,6 +101,49 @@ pub(super) fn detail(git: &Git, reference: &str, parent: usize) -> Result<Commit
         parent,
         files,
     })
+}
+
+/// Resolve only immutable object IDs for a file comparison, without fetching messages or paths.
+pub(super) fn pair(
+    git: &Git,
+    reference: &str,
+    parent: usize,
+) -> Result<(String, Option<String>), Failure> {
+    let revision = single_revision(reference)?;
+    let output = git.text(&[
+        "log",
+        "--no-show-signature",
+        "--max-count=1",
+        "--format=%H %P",
+        "--end-of-options",
+        &revision,
+        "--",
+    ])?;
+    let mut objects = output.split_whitespace();
+    let oid = objects.next().ok_or_else(|| failure("提交不存在"))?;
+    let parents: Vec<_> = objects.collect();
+    let baseline = if parents.is_empty() {
+        if parent != 0 {
+            return Err(failure("首提交没有父提交"));
+        }
+        None
+    } else {
+        Some(
+            parents
+                .get(parent)
+                .ok_or_else(|| failure("所选父提交不存在"))?
+                .to_string(),
+        )
+    };
+    Ok((oid.into(), baseline))
+}
+
+/// Keep `log`'s range/exclusion syntax from broadening a single-reference request.
+fn single_revision(reference: &str) -> Result<String, Failure> {
+    if reference.starts_with('^') || reference.contains("..") {
+        return Err(failure("历史来源必须是单个提交或分支"));
+    }
+    Ok(format!("{reference}^{{commit}}"))
 }
 
 /// Consume NUL-separated status/path pairs, preserving spaces and line breaks in paths.

@@ -46,10 +46,16 @@ pub fn execute(root: &Path, request: Request) -> Response {
             }
         }
         match request.operation {
-            Operation::Probe => Ok(Reply::Probe {
-                version: git.text(&["--version"])?,
-                path: git.path().to_string_lossy().into_owned(),
-            }),
+            Operation::Probe => {
+                let version = git.text(&["--version"])?;
+                if !version.starts_with("git version ") {
+                    return Err(failure("所选程序不是可用的 Git"));
+                }
+                Ok(Reply::Probe {
+                    version,
+                    path: git.path().to_string_lossy().into_owned(),
+                })
+            }
             Operation::Snapshot => Ok(Reply::Snapshot {
                 snapshot: snapshot(&git)?,
             }),

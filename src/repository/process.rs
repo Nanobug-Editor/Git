@@ -15,7 +15,7 @@ pub(super) struct Git {
 }
 
 impl Git {
-    /// Validate the path instead of silently falling back to a different installation.
+    /// Validate the selected path; executable probing belongs to the explicit settings request.
     pub(super) fn new(root: &Path, path: &str) -> Result<Self, Failure> {
         if !Path::new(path).is_absolute() {
             return Err(failure("Git 程序必须使用设置中选择的绝对路径"));
@@ -26,15 +26,10 @@ impl Git {
         if !executable.is_file() {
             return Err(failure("Git 程序路径必须指向文件"));
         }
-        let git = Self {
+        Ok(Self {
             executable,
             root: root.to_path_buf(),
-        };
-        let version = git.text(&["--version"])?;
-        if !version.starts_with("git version ") {
-            return Err(failure("所选程序不是可用的 Git"));
-        }
-        Ok(git)
+        })
     }
 
     /// The resolved executable is included in probe results.

@@ -93,6 +93,158 @@ fn repo() -> tempfile::TempDir {
 }
 
 #[test]
+fn history_page_keeps_large_commit_bodies_in_the_detail_request() {
+    let folder = repo();
+    let body = "Detailed explanation.\n".repeat(7_000);
+    let message_path = folder.path().join("message.txt");
+    for subject in ["first", "second"] {
+        std::fs::write(&message_path, format!("{subject}\n\n{body}")).unwrap();
+        git(
+            folder.path(),
+            &["commit", "--allow-empty", "-F", "message.txt"],
+        );
+    }
+    let Reply::History { commits, more } = request(
+        folder.path(),
+        Operation::History {
+            reference: "main".into(),
+            skip: 0,
+            limit: 2,
+        },
+    )
+    .result
+    .expect("large commit bodies must not crowd out the history page") else {
+        panic!("history page");
+    };
+    assert!(!more);
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[0].subject, "second");
+    assert_eq!(commits[1].subject, "first");
+    assert!(commits.iter().all(|commit| commit.message.is_empty()));
+    let Reply::CommitDetail { detail } = request(
+        folder.path(),
+        Operation::CommitDetail {
+            commit: commits[0].oid.clone(),
+            parent: 0,
+        },
+    )
+    .result
+    .unwrap() else {
+        panic!("commit detail");
+    };
+    assert_eq!(
+        detail.commit.message,
+        format!("second\n\n{}", body.trim_end())
+    );
+}
+
+#[test]
+fn historical_diff_versions_ignore_the_current_worktree_and_index() {
+    use nanobug_git_plugin::protocol::DiffSource;
+    let folder = repo();
+    std::fs::write(folder.path().join("example.txt"), "first\n").unwrap();
+    git(folder.path(), &["add", "."]);
+    git(folder.path(), &["commit", "-m", "initial"]);
+    std::fs::write(folder.path().join("example.txt"), "second\n").unwrap();
+    git(folder.path(), &["commit", "-am", "second"]);
+    let oid = git(folder.path(), &["rev-parse", "HEAD"]);
+    let operation = Operation::Diff {
+        source: DiffSource::History {
+            commit: oid,
+            parent: 0,
+        },
+        path: "example.txt".into(),
+    };
+    let Reply::Diff { diff: before } = request(folder.path(), operation.clone()).result.unwrap()
+    else {
+        panic!("historical diff");
+    };
+    std::fs::write(
+        folder.path().join("example.txt"),
+        "unrelated pending edit\n",
+    )
+    .unwrap();
+    git(folder.path(), &["add", "."]);
+    let Reply::Diff { diff: after } = request(folder.path(), operation).result.unwrap() else {
+        panic!("historical diff");
+    };
+    assert_eq!(before.old.text, "first\n");
+    assert_eq!(before.new.text, "second\n");
+    assert_eq!(before.old.text, after.old.text);
+    assert_eq!(before.new.text, after.new.text);
+    assert_eq!(
+        before.version, after.version,
+        "immutable history does not expire with pending edits"
+    );
+}
+
+#[test]
+fn historical_diffs_keep_root_and_selected_merge_parent_semantics() {
+    use nanobug_git_plugin::protocol::DiffSource;
+    let folder = repo();
+    std::fs::write(folder.path().join("example.txt"), "root\n").unwrap();
+    std::fs::write(folder.path().join("binary.bin"), [0, 1, 2]).unwrap();
+    git(folder.path(), &["add", "."]);
+    git(folder.path(), &["commit", "-m", "initial"]);
+    let root = git(folder.path(), &["rev-parse", "HEAD"]);
+    git(folder.path(), &["checkout", "-b", "topic"]);
+    std::fs::write(folder.path().join("example.txt"), "topic\n").unwrap();
+    git(folder.path(), &["commit", "-am", "topic"]);
+    git(folder.path(), &["checkout", "main"]);
+    git(folder.path(), &["commit", "--allow-empty", "-m", "main"]);
+    git(folder.path(), &["merge", "--no-ff", "topic", "-m", "merge"]);
+    let read = |commit: &str, parent, path: &str| {
+        request(
+            folder.path(),
+            Operation::Diff {
+                source: DiffSource::History {
+                    commit: commit.into(),
+                    parent,
+                },
+                path: path.into(),
+            },
+        )
+        .result
+    };
+    let Reply::Diff { diff } = read(&root, 0, "example.txt").unwrap() else {
+        panic!("root diff");
+    };
+    assert!(!diff.old.exists);
+    assert_eq!(diff.new.text, "root\n");
+    assert_eq!(diff.new.mode, "100644");
+    assert!(read(&root, 1, "example.txt").is_err());
+    let Reply::Diff { diff: first } = read("HEAD", 0, "example.txt").unwrap() else {
+        panic!("first parent");
+    };
+    let Reply::Diff { diff: second } = read("HEAD", 1, "example.txt").unwrap() else {
+        panic!("second parent");
+    };
+    assert_eq!(first.old.text, "root\n");
+    assert_eq!(first.new.text, "topic\n");
+    assert_eq!(second.old.text, "topic\n");
+    assert_eq!(second.new.text, "topic\n");
+    assert_ne!(first.version, second.version);
+    assert!(read("HEAD", 2, "example.txt").is_err());
+    assert!(read("missing-reference", 0, "example.txt").is_err());
+    assert!(read(&root, 0, "binary.bin").is_err());
+    for reference in ["main..main", "^main"] {
+        assert!(
+            request(
+                folder.path(),
+                Operation::History {
+                    reference: reference.into(),
+                    skip: 0,
+                    limit: 2,
+                }
+            )
+            .result
+            .is_err(),
+            "a history source must resolve to one commit"
+        );
+    }
+}
+
+#[test]
 fn history_and_diff_use_the_selected_commits_true_parent() {
     use nanobug_git_plugin::protocol::{ChangeKind, DiffSource};
     let folder = repo();
