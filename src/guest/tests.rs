@@ -116,7 +116,7 @@ fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
     assert!(state.panel().panes.iter().any(|pane| pane.id == "old" && pane.title.contains("父提交 2 · second-p")));
 }
 
-/// The wire presentation must keep the selected historical row above an inner detail window.
+/// The selected historical row stays above unwrapped detail panes, including asynchronous loading.
 #[test]
 fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection() {
     let commit = Commit { oid: "chosen".into(), subject: "Selected change".into(),
@@ -135,8 +135,8 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     assert_eq!(outer["type"], "frame", "opening a commit must retain the enclosing history window, including while loading");
     assert_eq!(outer["title"], "提交历史");
     assert_eq!(outer["child"]["children"][0]["node"]["id"], "history-summary");
-    assert_eq!(outer["child"]["children"][1]["node"]["type"], "frame");
-    assert_eq!(outer["child"]["children"][1]["node"]["title"], "提交详情");
+    assert_eq!(outer["child"]["children"][1]["node"]["type"], "inline");
+    assert!(state.message.is_empty(), "detail loading must not reserve a status row");
     let summary = panel.panes.iter().find(|pane| pane.id == "history-summary").unwrap();
     let summary = serde_json::to_value(&summary.content).unwrap();
     assert_eq!(summary["header"].as_array().unwrap().len(), 4);
@@ -153,6 +153,13 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail }, None);
     assert_eq!(state.panel().focus.as_deref(), Some("files"));
     state.panel().validate().unwrap();
+    let panel = state.handle(input(PluginEvent::Ui { action:"open-file".into(),
+        argument:json!({"pane":"files", "id":"src/file.rs"}) }, "")).surface.unwrap().panel.unwrap();
+    let layout = serde_json::to_value(&panel.layout).unwrap();
+    let details = &layout["children"][1]["node"]["child"]["children"][1]["node"];
+    assert_eq!(details["type"], "split");
+    assert_eq!(details["axis"], "horizontal");
+    assert!(!panel.panes.iter().any(|pane| pane.id == "operation-status"));
     let collapsed = state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"files"}) }, ""));
     let panel = collapsed.surface.unwrap().panel.unwrap();
     assert_eq!(panel.focus.as_deref(), Some("history"));

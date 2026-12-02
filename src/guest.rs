@@ -138,7 +138,8 @@ impl State {
             self.next_token = self.next_token.wrapping_add(1).max(1);
             let editor_revision = matches!(operation.get("kind").and_then(Value::as_str), Some("transform_merge" | "save_merge_file")).then_some(self.merge_native_revision);
             self.pending.insert(token, Pending { epoch: self.epoch, operation: operation.clone(), editor_revision });
-            self.message = "正在读取 Git…".into();
+            // Detail panes load in place without reserving a status row; failures still publish below.
+            self.message = if self.page == Page::Detail { String::new() } else { "正在读取 Git…".into() };
             Some(ServiceRequest {
                 token,
                 operation: Service::RunToolInput {

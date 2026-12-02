@@ -107,11 +107,11 @@ impl State {
         split(Axis::Vertical, vec![(Size::Fixed(2), inline("operation-status")), (Size::Flex(1), content)])
     }
 
-    /// Nest the file/message column and equal comparison panes below the selected history row.
+    /// Place the file/message column and comparison panes directly below the selected history row.
     fn detail_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let Some(detail) = &self.detail else {
             panes.push(label("loading", "提交", &self.message));
-            return frame("提交详情", inline("loading"));
+            return inline("loading");
         };
         let base = detail.commit.parents.get(detail.parent).map(|oid| format!("父提交 {} · {}", detail.parent + 1, &oid[..oid.len().min(8)])).unwrap_or_else(|| "初始提交 · 空树基准".into());
         let rows = file_tree_rows(
@@ -130,7 +130,7 @@ impl State {
         let content = split(Axis::Horizontal, vec![(Size::Flex(1), split(Axis::Vertical,
             vec![(Size::Flex(2), leaf("files")), (Size::Flex(1), leaf("message"))])),
             (Size::Flex(2), leaf("new")), (Size::Flex(2), leaf("old"))]);
-        frame("提交详情", self.with_status(panes, content))
+        self.with_status(panes, content)
     }
 
     /// Spacer rows are view mappings only; both sides retain their real document line numbers.
