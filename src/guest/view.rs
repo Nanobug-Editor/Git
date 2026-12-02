@@ -19,16 +19,18 @@ impl State {
             };
             panes.push(Pane { id: id.into(), title: if id == "commit" { title.into() } else { format!("{title} ({count})") }, content,
                 on_focus: Some("section".into()), bindings: self.bindings(id) });
-            let node = if id == "commit" && self.section == "commit" {
+            let node = if id == "commit" && self.commit_expanded {
                 panes.push(Pane { id: "commit-buttons".into(), title: String::new(), on_focus: None,
                     content: Content::Buttons { items: vec![
                         MenuItem { label: "提交(&C)".into(), action: "commit".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
                         MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
                     ] }, bindings: vec![] });
-                split(Axis::Vertical, vec![(Size::Flex(1), leaf(id)), (Size::Fixed(3), leaf("commit-buttons"))])
+                Layout::PaneWithFooter { id: id.into(), footer: "commit-buttons".into(), rows: 2 }
             } else { leaf(id) };
-            // Keep both border rows when collapsed, leaving the native content area at zero height.
-            sections.push(LayoutItem { size: if self.section == id { Size::Flex(1) } else { Size::Fixed(2) }, node });
+            // Twelve total rows include the draft border and internal actions; the list gets the rest.
+            let size = if id == "commit" && self.commit_expanded { Size::Fixed(12) }
+                else if id == self.reference_section { Size::Flex(1) } else { Size::Fixed(2) };
+            sections.push(LayoutItem { size, node });
         }
         let right = if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
             Page::History | Page::Detail => self.history_layout(&mut panes),

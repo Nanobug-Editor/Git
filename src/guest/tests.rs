@@ -7,6 +7,29 @@ fn input(event: PluginEvent, draft: &str) -> Input {
     serde_json::from_value(json!({"event":event,"document":null,"settings":{"git-path":"C:/Git/git.exe"},"draft":draft})).unwrap()
 }
 
+/// Opening the draft retains the last reference list and keeps its buttons inside a bounded window.
+#[test]
+fn commit_window_stays_bounded_beside_one_reference_list() {
+    let mut state = State::default();
+    for (section, expanded) in [("commit", "local"), ("remote", "remote"), ("commit", "remote"), ("tags", "tags")] {
+        let output = state.handle(input(PluginEvent::Ui { action: "section".into(),
+            argument: json!({"section": section}) }, "retained draft"));
+        let panel = output.surface.unwrap().panel.unwrap();
+        panel.validate().unwrap();
+        let layout = serde_json::to_value(&panel.layout).unwrap();
+        let sidebar = layout["children"][0]["node"]["children"].as_array().unwrap();
+        for (index, id) in ["tags", "local", "remote"].into_iter().enumerate() {
+            assert_eq!(sidebar[index]["size"]["type"], if id == expanded { "flex" } else { "fixed" });
+            if id != expanded { assert_eq!(sidebar[index]["size"]["value"], 2); }
+        }
+        assert_eq!(sidebar[3]["size"], json!({"type":"fixed", "value":12}));
+        assert_eq!(sidebar[3]["node"], json!({"type":"pane_with_footer", "id":"commit", "footer":"commit-buttons", "rows":2}));
+        assert_eq!(panel.focus.as_deref(), Some(section));
+        assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
+            Content::Text { document } if document.text == "retained draft")));
+    }
+}
+
 fn deliver(state: &mut State, operation: &Value, reply: Reply, revision: Option<u64>) -> Option<Value> {
     let value = json!({"code":0,"truncated":false,"stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap(),"stderr":""});
     state.receive(operation, &Ok(value), revision)

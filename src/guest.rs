@@ -38,6 +38,10 @@ struct State {
     focus_revision: u64,
     focus: String,
     section: String,
+    /// The one expanded reference list stays visible while the draft has focus.
+    reference_section: String,
+    /// Once opened, the bounded draft stays visible alongside the reference accordion.
+    commit_expanded: bool,
     page: Page,
     snapshot: Option<Snapshot>,
     selected: BTreeMap<String, String>,
@@ -76,7 +80,8 @@ impl Default for State {
     fn default() -> Self {
         Self {
             opened: false, revision: 0, focus_revision: 0, focus: "local".into(),
-            section: "local".into(), page: Page::References, snapshot: None,
+            section: "local".into(), reference_section: "local".into(), commit_expanded: false,
+            page: Page::References, snapshot: None,
             selected: BTreeMap::new(), collapsed: BTreeSet::new(), history: vec![],
             history_more: false, history_ref: String::new(), detail: None, diff: None,
             message: "在设置 → Git 中选择本机 Git 程序。".into(), draft: String::new(),
@@ -174,11 +179,13 @@ impl State {
                     self.focus(section);
                     self.menu = None;
                     if section == "commit" {
+                        self.commit_expanded = true;
                         self.page = Page::Work;
                         self.detail = None;
                         self.diff = None;
                         return Some(json!({"kind":"snapshot"}));
                     }
+                    self.reference_section = section.into();
                 }
             }
             "select" => { self.selected.insert(pane.into(), row); }
