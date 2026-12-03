@@ -34,3 +34,116 @@ fn updated_result_preserves_recovery_flag_validation() {
         );
     }
 }
+
+/// Large partial selections must fit the unchanged 256 KiB helper-input budget exactly.
+#[test]
+fn large_partial_selection_round_trips_within_control_transport() {
+    use nanobug_git_plugin::protocol::{DiffSource, MAX_CONTROL_BYTES, Selection};
+    for ids in [
+        (0..49_999).collect::<Vec<_>>(),
+        (0..100_000).step_by(2).collect(),
+    ] {
+        let selection = Selection {
+            path: "large.rs".into(),
+            source: DiffSource::Unstaged,
+            version: "a".repeat(64),
+            changes: Some(ids.clone()),
+        };
+        let encoded = serde_json::to_vec(&selection).unwrap();
+        assert!(
+            encoded.len() < MAX_CONTROL_BYTES,
+            "{} bytes exceed the helper-input limit",
+            encoded.len()
+        );
+        let decoded: Selection = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.changes.unwrap(), ids);
+    }
+}
+
+/// Malformed compact selections must fail instead of becoming whole-file selections.
+#[test]
+fn compact_selection_preserves_null_and_rejects_invalid_bitmaps() {
+    use nanobug_git_plugin::protocol::Selection;
+    let mut value =
+        json!({"path":"file", "source":{"kind":"unstaged"}, "version":"v", "changes":null});
+    assert!(
+        serde_json::from_value::<Selection>(value.clone())
+            .unwrap()
+            .changes
+            .is_none()
+    );
+    for invalid in [
+        json!("b:g"),
+        json!("unknown:ff"),
+        json!(format!("b:{}", "f".repeat(25_001))),
+        json!([100_000]),
+        json!(false),
+    ] {
+        value["changes"] = invalid;
+        assert!(serde_json::from_value::<Selection>(value.clone()).is_err());
+    }
+    value["changes"] = json!([3, 1, 3]);
+    assert_eq!(
+        serde_json::from_value::<Selection>(value).unwrap().changes,
+        Some(vec![1, 3])
+    );
+}
+
+/// A neighboring page may exceed control transport without discarding a bounded selected detail.
+#[test]
+fn combined_history_overflow_preserves_detail_and_rejects_missing_page_status() {
+    use nanobug_git_plugin::protocol::{Commit, CommitDetail, MAX_CONTROL_BYTES};
+    let current = Commit { oid: "current".into(), subject: "current".into(), message: "full message".into(),
+        author: "Author".into(), time: "2026-12-02 22:00:00".into(), references: String::new(), parents: vec!["root".into()] };
+    let mut neighbor = current.clone();
+    neighbor.subject = "x".repeat(MAX_CONTROL_BYTES);
+    let response = Response { result: Ok(Reply::HistoryDetail {
+        commits: Some(vec![neighbor]), more: true, history_error: None,
+        detail: CommitDetail { commit: current, parent: 0, files: vec![] },
+    }) };
+    let bytes = response.encode_bounded().unwrap();
+    assert!(bytes.len() <= MAX_CONTROL_BYTES);
+    let decoded: Response = serde_json::from_slice(&bytes).unwrap();
+    assert!(matches!(decoded.result, Ok(Reply::HistoryDetail { commits: None, history_error: Some(_), detail, .. })
+        if detail.commit.oid == "current"));
+    let mut invalid: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    invalid["result"]["Ok"]["history_error"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<Response>(invalid).is_err());
+}
+
+/// Bundled previews share compact diff encoding and preserve selected metadata on payload overflow.
+#[test]
+fn bundled_preview_transport_round_trips_compact_rows_and_preserves_detail_on_overflow() {
+    use nanobug_git_plugin::protocol::{ChangedFile, Commit, CommitDetail, DiffRow, DiffSource, FileDiff,
+        MAX_DIFF_REPLY_BYTES, TextVersion};
+    let detail = CommitDetail { commit: Commit { oid: "a".repeat(40), subject: "selected".into(),
+        message: "full message".into(), author: "Author".into(), time: "now".into(), references: String::new(), parents: vec![] },
+        parent: 0, files: vec![ChangedFile { path: "first.rs".into(), status: "A".into() }] };
+    let text = "line\n".repeat(20_000);
+    let mut diff = FileDiff { path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
+        old: TextVersion { text: text.clone(), exists: true, mode: "100644".into() },
+        new: TextVersion { text, exists: true, mode: "100644".into() }, version: "v".into(),
+        rows: (0..20_000).map(|line| DiffRow { new: Some(line), old: Some(line), kind: nanobug_git_plugin::protocol::ChangeKind::Equal, change: None }).collect(), changes: vec![] };
+    let response = Response { result: Ok(Reply::CommitPreview { detail: detail.clone(), diff: Some(diff.clone()), diff_error: None }) };
+    let bytes = response.encode_bounded().unwrap();
+    assert!(bytes.len() < MAX_DIFF_REPLY_BYTES);
+    let decoded: Response = serde_json::from_slice(&bytes).unwrap();
+    assert!(matches!(decoded.result, Ok(Reply::CommitPreview { diff: Some(diff), .. }) if diff.rows.len() == 20_000));
+    diff.new.text = "x".repeat(MAX_DIFF_REPLY_BYTES);
+    for response in [
+        Reply::CommitPreview { detail: detail.clone(), diff: Some(diff.clone()), diff_error: None },
+        Reply::HistoryPreview { detail, diff: Some(diff), diff_error: None, commits: Some(vec![]), more: false, history_error: None },
+    ] {
+        let bytes = Response { result: Ok(response) }.encode_bounded().unwrap();
+        assert!(bytes.len() < MAX_DIFF_REPLY_BYTES);
+        let decoded: Response = serde_json::from_slice(&bytes).unwrap();
+        match decoded.result.unwrap() {
+            Reply::CommitPreview { detail, diff, diff_error } | Reply::HistoryPreview { detail, diff, diff_error, .. } => {
+                assert_eq!(detail.files[0].path, "first.rs");
+                assert!(diff.is_none());
+                assert!(diff_error.is_some());
+            }
+            _ => panic!("preview reply"),
+        }
+    }
+}

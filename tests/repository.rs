@@ -92,6 +92,114 @@ fn repo() -> tempfile::TempDir {
     folder
 }
 
+/// A single initial read returns current or selected history and handles an unborn branch quietly.
+#[test]
+fn bundled_browse_returns_snapshot_and_selected_history_without_checkout() {
+    let folder = repo();
+    let Reply::Browse { snapshot, reference, commits, history_error, more } = request(folder.path(),
+        Operation::Browse { reference: None, limit: 1 }).result.unwrap() else { panic!("browse"); };
+    assert!(snapshot.head.is_none());
+    assert!(reference.is_none());
+    assert!(commits.unwrap().is_empty());
+    assert!(!more);
+    assert!(history_error.is_none());
+    git(folder.path(), &["commit", "--allow-empty", "-m", "first"]);
+    git(folder.path(), &["branch", "topic"]);
+    git(folder.path(), &["commit", "--allow-empty", "-m", "second"]);
+    let Reply::Browse { snapshot, reference, commits, more, history_error } = request(folder.path(),
+        Operation::Browse { reference: None, limit: 1 }).result.unwrap() else { panic!("browse"); };
+    assert_eq!(reference.as_deref(), Some("refs/heads/main"));
+    assert_eq!(commits.unwrap()[0].subject, "second");
+    assert!(more);
+    assert!(history_error.is_none());
+    assert_eq!(snapshot.branch.as_deref(), Some("main"));
+    let Reply::Browse { reference, commits, .. } = request(folder.path(),
+        Operation::Browse { reference: Some("refs/heads/topic".into()), limit: 1 }).result.unwrap() else { panic!("browse"); };
+    assert_eq!(reference.as_deref(), Some("refs/heads/topic"));
+    assert_eq!(commits.unwrap()[0].subject, "first");
+    assert_eq!(git(folder.path(), &["branch", "--show-current"]), "main");
+}
+
+/// Cache checks avoid history regeneration unless the selected tip actually changed.
+#[test]
+fn cache_check_returns_only_changed_repository_data() {
+    use nanobug_git_plugin::protocol::snapshot_fingerprint;
+    let folder = repo();
+    git(folder.path(), &["commit", "--allow-empty", "-m", "first"]);
+    let Reply::Browse { snapshot, reference, commits, .. } = request(folder.path(),
+        Operation::Browse { reference: None, limit: 100 }).result.unwrap() else { panic!("browse"); };
+    let fingerprint = snapshot_fingerprint(&snapshot);
+    let tip = Some(commits.unwrap()[0].oid.clone());
+    let check = || Operation::Check { snapshot_fingerprint: fingerprint.clone(), reference: reference.clone(), tip: tip.clone(), limit: 100 };
+    let Reply::Checked { snapshot, commits, history_error, .. } = request(folder.path(), check()).result.unwrap() else { panic!("check"); };
+    assert!(snapshot.is_none() && commits.is_none() && history_error.is_none());
+    std::fs::write(folder.path().join("new.txt"), "worktree change").unwrap();
+    let Reply::Checked { snapshot, commits, .. } = request(folder.path(), check()).result.unwrap() else { panic!("check"); };
+    assert!(snapshot.is_some() && commits.is_none(), "worktree changes do not regenerate history");
+    git(folder.path(), &["add", "new.txt"]);
+    git(folder.path(), &["commit", "-m", "second"]);
+    let Reply::Checked { snapshot, commits, history_error, .. } = request(folder.path(), check()).result.unwrap() else { panic!("check"); };
+    assert!(snapshot.is_some() && history_error.is_none());
+    assert_eq!(commits.unwrap()[0].subject, "second");
+}
+
+/// Preview reads select the first tree file or an existing preference in the same helper reply.
+#[test]
+fn bundled_commit_preview_loads_first_or_preferred_changed_file() {
+    let folder = repo();
+    std::fs::create_dir_all(folder.path().join("src/nested")).unwrap();
+    std::fs::write(folder.path().join("src/nested/a.rs"), "first file\n").unwrap();
+    std::fs::write(folder.path().join("z.rs"), "last file\n").unwrap();
+    git(folder.path(), &["add", "."]);
+    git(folder.path(), &["commit", "-m", "files", "-m", "Complete message body"]);
+    let commit = git(folder.path(), &["rev-parse", "HEAD"]);
+    for (preferred, expected) in [(None, "src/nested/a.rs"), (Some("z.rs"), "z.rs"), (Some("removed.rs"), "src/nested/a.rs")] {
+        let Reply::CommitPreview { detail, diff, diff_error } = request(folder.path(),
+            Operation::CommitPreview { commit: commit.clone(), parent: 0, path: preferred.map(str::to_owned) }).result.unwrap()
+            else { panic!("preview"); };
+        assert_eq!(detail.commit.oid, commit);
+        assert!(detail.commit.message.contains("Complete message body"));
+        assert_eq!(detail.files.len(), 2);
+        let diff = diff.unwrap();
+        assert_eq!(diff.path, expected);
+        assert!(diff.old.text.is_empty());
+        assert!(!diff.new.text.is_empty());
+        assert!(diff_error.is_none());
+    }
+    assert!(git(folder.path(), &["status", "--porcelain"]).is_empty());
+}
+
+/// Page and binary-preview failures are independent; empty commits need no automatic comparison.
+#[test]
+fn bundled_history_preview_preserves_detail_on_independent_read_failures() {
+    let folder = repo();
+    std::fs::write(folder.path().join("binary.bin"), [0u8, 1, 2, 3]).unwrap();
+    git(folder.path(), &["add", "."]);
+    git(folder.path(), &["commit", "-m", "binary"]);
+    let commit = git(folder.path(), &["rev-parse", "HEAD"]);
+    let Reply::HistoryPreview { commits, history_error, detail, diff, diff_error, .. } = request(folder.path(),
+        Operation::HistoryPreview { reference: "missing-ref".into(), skip: 1, limit: 10,
+            commit: commit.clone(), parent: 0, path: None }).result.unwrap() else { panic!("history preview"); };
+    assert!(commits.is_none());
+    assert!(history_error.is_some());
+    assert_eq!(detail.files[0].path, "binary.bin");
+    assert!(diff.is_none());
+    assert!(diff_error.is_some());
+    let Reply::HistoryPreview { commits, more, history_error, detail, .. } = request(folder.path(),
+        Operation::HistoryPreview { reference: commit.clone(), skip: 0, limit: 10,
+            commit, parent: 0, path: None }).result.unwrap() else { panic!("history preview"); };
+    assert_eq!(commits.unwrap().len(), 1);
+    assert!(!more);
+    assert!(history_error.is_none());
+    assert_eq!(detail.commit.subject, "binary");
+    git(folder.path(), &["commit", "--allow-empty", "-m", "empty"]);
+    let Reply::CommitPreview { detail, diff, diff_error } = request(folder.path(),
+        Operation::CommitPreview { commit: "HEAD".into(), parent: 0, path: None }).result.unwrap() else { panic!("preview"); };
+    assert!(detail.files.is_empty());
+    assert!(diff.is_none());
+    assert!(diff_error.is_none());
+}
+
 #[test]
 fn history_page_keeps_large_commit_bodies_in_the_detail_request() {
     let folder = repo();
@@ -769,4 +877,128 @@ fn a_same_commit_external_checkout_cannot_redirect_the_pending_merge() {
     assert_eq!(git(root, &["rev-parse", "HEAD"]), head);
     assert_eq!(git(root, &["symbolic-ref", "--short", "HEAD"]), "other");
     assert!(!root.join(".git/MERGE_HEAD").exists());
+}
+
+/// Full 20k-line comparisons survive the helper transport and selected commits retain unchecked edits.
+#[test]
+fn large_diff_keeps_complete_documents_and_partial_commit_selection() {
+    use nanobug_git_plugin::protocol::{DiffSource, MAX_DIFF_REPLY_BYTES, Selection};
+    let folder = repo();
+    let root = folder.path();
+    let lines: Vec<_> = (0..20_000)
+        .map(|line| format!("let value_{line} = {line}; // 完整文本\n"))
+        .collect();
+    let before = lines.concat();
+    assert!(before.len() > 700 * 1024);
+    std::fs::write(root.join("large.rs"), &before).unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "large base"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let mut changed = lines.clone();
+    changed[40] = "let selected_change = 40;\n".into();
+    changed[19_000] = "let unchecked_change = 19000;\n".into();
+    let after = changed.concat();
+    std::fs::write(root.join("large.rs"), &after).unwrap();
+    let started = std::time::Instant::now();
+    let response = request(
+        root,
+        Operation::Diff {
+            source: DiffSource::Unstaged,
+            path: "large.rs".into(),
+        },
+    );
+    let bytes = response.clone().encode_bounded().unwrap().len();
+    if let Some(path) = std::env::var_os("NANOBUG_GIT_DIFF_CAPTURE") {
+        std::fs::write(path, response.clone().encode_bounded().unwrap()).unwrap();
+    }
+    eprintln!(
+        "large diff: source={}+{} bytes, reply={bytes} bytes, helper={:?}",
+        before.len(),
+        after.len(),
+        started.elapsed()
+    );
+    assert!(bytes > 256 * 1024 && bytes <= MAX_DIFF_REPLY_BYTES);
+    let Reply::Diff { diff } = response.result.unwrap() else {
+        panic!("full diff")
+    };
+    assert_eq!(diff.old.text, before);
+    assert_eq!(diff.new.text, after);
+    assert_eq!(diff.rows.len(), 20_000);
+    assert_eq!(diff.rows.last().unwrap().new, Some(19_999));
+    assert_eq!(diff.rows.last().unwrap().old, Some(19_999));
+    let selected = diff
+        .changes
+        .iter()
+        .find(|change| change.new_start == 40)
+        .unwrap()
+        .id;
+    request(
+        root,
+        Operation::Commit {
+            message: "selected large-file change".into(),
+            selections: vec![Selection {
+                path: diff.path,
+                source: diff.source,
+                version: diff.version,
+                changes: Some(vec![selected]),
+            }],
+            expected_head: Some(head),
+        },
+    )
+    .result
+    .unwrap();
+    let committed = git(root, &["show", "HEAD:large.rs"]);
+    changed[19_000] = lines[19_000].clone();
+    assert_eq!(committed, changed.concat().trim_end_matches('\n'));
+    assert_eq!(
+        std::fs::read_to_string(root.join("large.rs")).unwrap(),
+        after
+    );
+}
+
+/// A near-complete 50k-line insertion stays within the unchanged control channel and leaves one line uncommitted.
+#[test]
+fn fifty_thousand_line_partial_commit_keeps_the_unchecked_line() {
+    use nanobug_git_plugin::protocol::{DiffSource, MAX_CONTROL_BYTES, Selection};
+    let folder = repo();
+    let root = folder.path();
+    let text = (0..50_000)
+        .map(|line| format!("line {line}\n"))
+        .collect::<String>();
+    std::fs::write(root.join("large.txt"), &text).unwrap();
+    let response = request(
+        root,
+        Operation::Diff {
+            source: DiffSource::Unstaged,
+            path: "large.txt".into(),
+        },
+    );
+    if let Some(path) = std::env::var_os("NANOBUG_GIT_SELECTION_CAPTURE") {
+        std::fs::write(path, response.clone().encode_bounded().unwrap()).unwrap();
+    }
+    let Reply::Diff { diff } = response.result.unwrap() else {
+        panic!("large insertion diff")
+    };
+    assert_eq!(diff.changes.len(), 50_000);
+    let operation = Operation::Commit {
+        message: "all but the last line".into(),
+        expected_head: None,
+        selections: vec![Selection {
+            path: diff.path,
+            source: diff.source,
+            version: diff.version,
+            changes: Some((0..49_999).collect()),
+        }],
+    };
+    let size = serde_json::to_vec(&operation).unwrap().len();
+    eprintln!("49,999 line selection commit operation: {size} bytes");
+    assert!(size < MAX_CONTROL_BYTES);
+    request(root, operation).result.unwrap();
+    let committed = git(root, &["show", "HEAD:large.txt"]);
+    assert_eq!(committed.lines().count(), 49_999);
+    assert!(committed.ends_with("line 49998"));
+    assert_eq!(
+        std::fs::read_to_string(root.join("large.txt")).unwrap(),
+        text
+    );
 }

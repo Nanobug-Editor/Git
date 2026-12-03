@@ -321,33 +321,22 @@ fn apply_selection(
     if selections.iter().any(|item| item.changes.is_none()) {
         return Ok(new.clone());
     }
-    let (_, changes) = diff::align(&old.text, &new.text);
+    let old_source = nanobug_comparison::TextSnapshot { text: &old.text, exists: old.exists };
+    let new_source = nanobug_comparison::TextSnapshot { text: &new.text, exists: new.exists };
+    let comparison = nanobug_comparison::compare_versions(old_source, new_source);
     let wanted: BTreeSet<_> = selections
         .iter()
         .flat_map(|item| item.changes.as_ref().into_iter().flatten().copied())
         .collect();
-    if wanted.is_empty() || wanted.iter().any(|&id| id >= changes.len()) {
+    if wanted.is_empty() || wanted.iter().any(|&id| id >= comparison.changes.len()) {
         return Err(failure("所选改动行已经失效"));
     }
-    let old_lines: Vec<_> = old.text.split_inclusive('\n').collect();
-    let new_lines: Vec<_> = new.text.split_inclusive('\n').collect();
-    let mut text = String::new();
-    let mut cursor = 0;
-    for change in changes.iter().filter(|change| wanted.contains(&change.id)) {
-        for line in &old_lines[cursor..change.old_start] {
-            text.push_str(line);
-        }
-        for line in &new_lines[change.new_start..change.new_end] {
-            text.push_str(line);
-        }
-        cursor = change.old_end;
-    }
-    for line in &old_lines[cursor..] {
-        text.push_str(line);
-    }
-    let all = wanted.len() == changes.len();
+    let selected = nanobug_comparison::apply_selected(old_source, new_source,
+        &comparison.fingerprint, &wanted.into_iter().collect::<Vec<_>>())
+        .map_err(|error| failure(error.message))?;
+    let all = selected.complete;
     Ok(TextVersion {
-        text,
+        text: selected.text,
         exists: if all {
             new.exists
         } else {

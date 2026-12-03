@@ -3,7 +3,7 @@
 use super::{Git, commit::git_path, diff, failure, pending, snapshot, updated};
 use crate::conflict::parse as blocks;
 use crate::protocol::{
-    Failure, MergeAction, MergeBlock, MergeFile, MergeState, Operation, Reply, SideDecision,
+    Failure, MergeAction, MergeFile, MergeState, Operation, Reply,
     TextVersion,
 };
 use serde::{Deserialize, Serialize};
@@ -178,113 +178,20 @@ fn read(git: &Git, path: &str) -> Result<MergeFile, Failure> {
     })
 }
 
-/// Alter only the supplied unsaved result; complex conflicts never receive a guessed resolution.
+/// Validate Git freshness, then let the shared model transform only the supplied unsaved result.
 fn transform(
-    git: &Git,
-    path: &str,
-    version: &str,
-    mut result: String,
-    action: MergeAction,
-    selected: Option<usize>,
+    git: &Git, path: &str, version: &str, result: String,
+    action: MergeAction, selected: Option<usize>,
 ) -> Result<Reply, Failure> {
     pending::check(git, path, version)?;
     let mut file = read(git, path)?;
-    let existing = blocks(&result)?;
-    if matches!(action, MergeAction::ApplyNonConflicting) {
-        file.result = crate::conflict::apply_non_conflicting(
-            &file.base.text,
-            &file.current.text,
-            &file.incoming.text,
-            &result,
-        )?;
-        file.blocks = blocks(&file.result)?;
-        file.marker_error = None;
-        return Ok(Reply::MergeFile { file });
-    }
-    if !matches!(
-        action,
-        MergeAction::ApplyNonConflicting | MergeAction::ResolveSimple
-    ) && selected.is_none_or(|id| id >= existing.len())
-    {
-        return Err(failure("请先选择一个冲突块"));
-    }
-    for mut item in existing.into_iter().rev() {
-        let replacement = match action {
-            MergeAction::UseCurrent if selected == Some(item.id) => Some(item.current.clone()),
-            MergeAction::UseIncoming if selected == Some(item.id) => Some(item.incoming.clone()),
-            MergeAction::UseBoth if selected == Some(item.id) => {
-                Some(format!("{}{}", item.current, item.incoming))
-            }
-            MergeAction::AcceptCurrent
-            | MergeAction::IgnoreCurrent
-            | MergeAction::AcceptIncoming
-            | MergeAction::IgnoreIncoming
-                if selected == Some(item.id) =>
-            {
-                match action {
-                    MergeAction::AcceptCurrent => {
-                        item.current_decision = Some(SideDecision::Accept)
-                    }
-                    MergeAction::IgnoreCurrent => {
-                        item.current_decision = Some(SideDecision::Ignore)
-                    }
-                    MergeAction::AcceptIncoming => {
-                        item.incoming_decision = Some(SideDecision::Accept)
-                    }
-                    MergeAction::IgnoreIncoming => {
-                        item.incoming_decision = Some(SideDecision::Ignore)
-                    }
-                    _ => unreachable!(),
-                }
-                Some(render_decisions(&item))
-            }
-            MergeAction::ResolveSimple => crate::conflict::resolve_simple(&item),
-            _ => None,
-        };
-        if let Some(replacement) = replacement {
-            result.replace_range(item.start..item.end, &replacement);
-        }
-    }
-    file.blocks = blocks(&result)?;
-    file.result = result;
+    file.result = nanobug_comparison::transform_result(
+        &file.base.text, &file.current.text, &file.incoming.text, &result, action, selected,
+    ).map_err(|error| failure(error.message))?;
+    file.blocks = blocks(&file.result)?;
     file.marker_error = None;
     Ok(Reply::MergeFile { file })
 }
-
-/// Resolve after both decisions; otherwise preserve a valid editable conflict block.
-fn render_decisions(block: &MergeBlock) -> String {
-    if let (Some(current), Some(incoming)) = (block.current_decision, block.incoming_decision) {
-        return match (current, incoming) {
-            (SideDecision::Accept, SideDecision::Accept) if block.current == block.incoming => {
-                block.current.clone()
-            }
-            (SideDecision::Accept, SideDecision::Accept) => {
-                format!("{}{}", block.current, block.incoming)
-            }
-            (SideDecision::Accept, SideDecision::Ignore) => block.current.clone(),
-            (SideDecision::Ignore, SideDecision::Accept) => block.incoming.clone(),
-            (SideDecision::Ignore, SideDecision::Ignore) => block.base.clone().unwrap_or_default(),
-        };
-    }
-    let label = |value| match value {
-        Some(SideDecision::Accept) => " [nanobug:accept]",
-        Some(SideDecision::Ignore) => " [nanobug:ignore]",
-        None => "",
-    };
-    let base = block
-        .base
-        .as_ref()
-        .map(|base| format!("||||||| base\n{base}"))
-        .unwrap_or_default();
-    format!(
-        "<<<<<<< current{}\n{}{base}=======\n{}>>>>>>> incoming{}\n",
-        label(block.current_decision),
-        block.current,
-        block.incoming,
-        label(block.incoming_decision)
-    )
-}
-
 /// Persist one result, marking the index resolved only when all its conflict markers are gone.
 fn save(
     git: &Git,

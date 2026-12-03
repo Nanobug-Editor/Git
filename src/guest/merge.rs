@@ -2,6 +2,7 @@
 
 use super::*;
 use nanobug_plugin_sdk::panel::*;
+use nanobug_plugin_sdk::comparison::{self, ComparisonPane, ComparisonFooter};
 use super::view::{leaf, split, label};
 
 impl State {
@@ -23,7 +24,8 @@ impl State {
     pub(super) fn merge_action(&mut self, action: &str, argument: &Value) -> Option<Value> {
         self.menu = None;
         match action {
-            "merge-list" => { self.page = Page::Merge; self.merge_file = None; self.focus("conflicts"); }
+            "merge-list" => { self.page = Page::Merge; self.merge_file = None; self.focus("conflicts");
+                self.message = "选择冲突文件并按 Enter，打开三栏手动解决。".into(); }
             "merge-open" => {
                 let path = argument.get("id").and_then(Value::as_str)?;
                 return Some(json!({"kind":"merge_file","path":path}));
@@ -65,37 +67,42 @@ impl State {
     pub(super) fn merge_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let merge = self.snapshot.as_ref().and_then(|snapshot| snapshot.merge.as_ref());
         let rows = merge.into_iter().flat_map(|merge| &merge.conflicts).map(|path| Row { id: path.clone(), text: path.clone(), ..Default::default() }).collect();
-        panes.push(Pane { id: "conflicts".into(), title: "冲突文件".into(), on_focus: None, bindings: vec![], content: Content::List { rows, header: vec![], selected: None, on_select: Some("select".into()), on_activate: Some("merge-open".into()) } });
+        panes.push(Pane { id: "conflicts".into(), title: "冲突文件".into(), on_focus: None, bindings: vec![], content: Content::List { rows, header: vec![], selected: None, on_select: Some("select".into()), on_activate: Some("merge-open".into()), on_reach_end: None } });
         let mut columns = vec![(Size::Fixed(24), leaf("conflicts"))];
         if let Some(file) = &self.merge_file {
-            for (id, title, text, editable) in [("merge-current", "当前版本", &file.current.text, false), ("merge-result", "合并结果", &file.result, true), ("merge-incoming", "合入版本", &file.incoming.text, false)] {
+            let source = |id: &str, title: &str, text: &str, editable: bool| {
                 let document = TextDocument { id: format!("{id}:{}:{}", file.path, file.version),
                     revision: if editable { self.merge_revision } else { 0 }, expected_revision: if editable { self.merge_expected_revision } else { None },
-                    text: text.clone(), read_only: !editable, path: Some(file.path.clone()),
+                    text: text.into(), read_only: !editable, path: Some(file.path.clone()),
                     reveal_line: if editable { file.blocks.get(self.merge_block).map(|block| file.result[..block.start.min(file.result.len())].bytes().filter(|byte| *byte == b'\n').count()) } else { None },
                     reveal_revision: self.merge_reveal,
                     on_change: editable.then(|| "merge-change".into()), ..Default::default() };
-                panes.push(Pane { id: id.into(), title: title.into(), content: Content::Text { document }, on_focus: None, bindings: vec![] });
-                let button_id = format!("{id}-actions");
                 let items = match id {
                     "merge-current" => vec![transform("接受当前(&A)", "accept_current", false), transform("忽略当前(&I)", "ignore_current", false)],
                     "merge-incoming" => vec![transform("接受合入(&A)", "accept_incoming", false), transform("忽略合入(&I)", "ignore_incoming", false)],
                     _ => vec![transform("使用当前(&L)", "use_current", false), transform("使用合入(&R)", "use_incoming", false), transform("保留双方(&B)", "use_both", false)],
                 };
-                panes.push(buttons(&button_id, items));
-                columns.push((Size::Flex(1), split(Axis::Vertical, vec![(Size::Flex(1), leaf(id)), (Size::Fixed(3), leaf(&button_id))])));
-            }
-        } else {
-            panes.push(label("merge-empty", "合并", if merge.is_some_and(|merge| merge.conflicts.is_empty()) { "所有冲突文件已处理，可接受并完成本次合并。" } else { "选择冲突文件并按 Enter，打开三栏手动解决。" }));
+                let mut pane = ComparisonPane::new(id, title, document);
+                pane.footer = Some(ComparisonFooter { id: format!("{id}-actions"), items, bindings: vec![], rows: 3 });
+                pane
+            };
+            let comparison = comparison::three_way(
+                source("merge-current", "当前版本", &file.current.text, false),
+                source("merge-result", "合并结果", &file.result, true),
+                source("merge-incoming", "合入版本", &file.incoming.text, false), "merge-comparison");
+            columns.push((Size::Flex(3), comparison.append_to(panes)));        } else {
+            panes.push(label("merge-empty", "合并", ""));
             columns.push((Size::Flex(1), leaf("merge-empty")));
         }
         let count = self.merge_file.as_ref().map_or(0, |file| file.blocks.len());
-        panes.push(label("merge-status", "", &if self.message.is_empty() { self.merge_file.as_ref().map_or_else(|| "关闭界面会保留合并状态；中止是独立操作。".into(), |file| format!("{} · 当前冲突 {}/{}", file.path, (self.merge_block + 1).min(count), count)) } else { self.message.clone() }));
+        if let Some(pane) = panes.iter_mut().find(|pane| pane.id == "merge-result") {
+            pane.title = format!("合并结果 · 当前冲突 {}/{}", (self.merge_block + 1).min(count), count);
+        }
         panes.push(buttons("merge-tools", vec![transform("应用无冲突更改(&N)", "apply_non_conflicting", self.merge_file.is_none()), transform("解决简单冲突(&S)", "resolve_simple", self.merge_file.is_none()),
             item("上个冲突(&P)", "merge-previous", count == 0), item("下个冲突(&X)", "merge-next", count == 0)]));
         panes.push(buttons("merge-actions", vec![item("应用更改(&A)", "merge-apply", self.merge_file.is_none()), item("保存并关闭(&S)", "merge-save-close", self.merge_file.is_none()),
             item("接受并完成(&F)", "merge-finish", !merge.is_some_and(|merge| merge.plugin_started && merge.conflicts.is_empty())), item("返回文件列表(&B)", "merge-list", false)]));
-        split(Axis::Vertical, vec![(Size::Fixed(2), leaf("merge-status")), (Size::Fixed(3), leaf("merge-tools")), (Size::Flex(1), split(Axis::Horizontal, columns)), (Size::Fixed(3), leaf("merge-actions"))])
+        split(Axis::Vertical, vec![(Size::Fixed(3), leaf("merge-tools")), (Size::Flex(1), split(Axis::Horizontal, columns)), (Size::Fixed(3), leaf("merge-actions"))])
     }
 }
 

@@ -1,6 +1,7 @@
 //! Execute project-bound Git operations without a shell or changing the worktree implicitly.
 
 mod branches;
+mod browse;
 mod commit;
 mod diff;
 mod history;
@@ -25,9 +26,14 @@ pub fn execute(root: &Path, request: Request) -> Response {
         let _write_guard = match &request.operation {
             Operation::Probe
             | Operation::Snapshot
+            | Operation::Check { .. }
+            | Operation::Browse { .. }
             | Operation::Refresh { .. }
             | Operation::History { .. }
+            | Operation::HistoryDetail { .. }
             | Operation::CommitDetail { .. }
+            | Operation::CommitPreview { .. }
+            | Operation::HistoryPreview { .. }
             | Operation::Diff { .. }
             | Operation::MergeFile { .. }
             | Operation::TransformMerge { .. } => None,
@@ -59,6 +65,9 @@ pub fn execute(root: &Path, request: Request) -> Response {
             Operation::Snapshot => Ok(Reply::Snapshot {
                 snapshot: snapshot(&git)?,
             }),
+            Operation::Browse { reference, limit } => browse::initial(&git, reference.as_deref(), limit),
+            Operation::Check { snapshot_fingerprint, reference, tip, limit } =>
+                browse::check(&git, &snapshot_fingerprint, reference.as_deref(), tip.as_deref(), limit),
             Operation::Refresh { source, path } => {
                 let snapshot = snapshot(&git)?;
                 let (diff, diff_error) = match diff::read(&git, source, &path) {
@@ -76,9 +85,15 @@ pub fn execute(root: &Path, request: Request) -> Response {
                 skip,
                 limit,
             } => history::history(&git, &reference, skip, limit),
+            Operation::HistoryDetail { reference, skip, limit, commit, parent } =>
+                history::expanded_detail(&git, &reference, skip, limit, &commit, parent),
             Operation::CommitDetail { commit, parent } => Ok(Reply::CommitDetail {
                 detail: history::detail(&git, &commit, parent)?,
             }),
+            Operation::CommitPreview { commit, parent, path } =>
+                browse::preview(&git, &commit, parent, path.as_deref()),
+            Operation::HistoryPreview { reference, skip, limit, commit, parent, path } =>
+                browse::expanded(&git, &reference, skip, limit, &commit, parent, path.as_deref()),
             Operation::Diff { source, path } => Ok(Reply::Diff {
                 diff: diff::read(&git, source, &path)?,
             }),

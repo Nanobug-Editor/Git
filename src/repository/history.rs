@@ -3,7 +3,8 @@
 use super::{Git, failure};
 use crate::protocol::{ChangedFile, Commit, CommitDetail, Failure, Reply};
 
-/// Return a bounded page, checking one extra commit to advertise further history.
+/// Return a topological page of `reference` after `skip`, checking one row beyond `limit`.
+/// Reuse an immutable reference when appending pages so branch advances cannot shift the offsets.
 pub(super) fn history(
     git: &Git,
     reference: &str,
@@ -19,7 +20,27 @@ pub(super) fn history(
     })
 }
 
-/// Resolve the reference and fetch metadata in one process; full messages belong to detail views.
+/// Read `commit` against `parent`, then attempt the next `reference` page after `skip`.
+/// A paging error preserves the complete detail; both reads are bounded and never modify Git state.
+pub(super) fn expanded_detail(
+    git: &Git,
+    reference: &str,
+    skip: usize,
+    limit: usize,
+    commit: &str,
+    parent: usize,
+) -> Result<Reply, Failure> {
+    let detail = detail(git, commit, parent)?;
+    let (commits, more, history_error) = match history(git, reference, skip, limit) {
+        Ok(Reply::History { commits, more }) => (Some(commits), more, None),
+        Err(error) => (None, false, Some(error.message)),
+        Ok(_) => unreachable!("history returns only complete history pages"),
+    };
+    Ok(Reply::HistoryDetail { commits, more, history_error, detail })
+}
+
+/// Read metadata from one revision in descendant-before-parent order, independent of commit dates.
+/// `skip` and `limit` bound the walk; `full_message` is enabled only for a selected detail row.
 fn log(
     git: &Git,
     reference: &str,
@@ -35,6 +56,7 @@ fn log(
     };
     let output = git.text(&[
         "log",
+        "--topo-order",
         "-z",
         "--no-show-signature",
         "--date=format:%Y-%m-%d %H:%M:%S",

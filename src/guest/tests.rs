@@ -3,27 +3,38 @@
 use super::*;
 use nanobug_plugin_sdk::panel::Content;
 
+mod expanded;
+mod refs;
+mod loading;
+mod preview;
+mod persistence;
+mod pagination;
+
 fn input(event: PluginEvent, draft: &str) -> Input {
     serde_json::from_value(json!({"event":event,"document":null,"settings":{"git-path":"C:/Git/git.exe"},"draft":draft})).unwrap()
 }
 
-/// Opening the draft retains the last reference list and keeps its buttons inside a bounded window.
+/// Switching sections grants exactly one pane the remaining space and retains four-row previews.
 #[test]
-fn commit_window_stays_bounded_beside_one_reference_list() {
-    let mut state = State::default();
-    for (section, expanded) in [("commit", "local"), ("remote", "remote"), ("commit", "remote"), ("tags", "tags")] {
+fn sidebar_previews_keep_four_content_rows_and_one_expanded_section() {
+    let mut state = State { opened: true, ..State::default() };
+    let mut actions_visible = false;
+    for section in ["local", "tags", "remote", "commit", "remote", "commit", "tags", "local"] {
+        actions_visible |= section == "commit";
         let output = state.handle(input(PluginEvent::Ui { action: "section".into(),
             argument: json!({"section": section}) }, "retained draft"));
         let panel = output.surface.unwrap().panel.unwrap();
         panel.validate().unwrap();
         let layout = serde_json::to_value(&panel.layout).unwrap();
         let sidebar = layout["children"][0]["node"]["children"].as_array().unwrap();
-        for (index, id) in ["tags", "local", "remote"].into_iter().enumerate() {
-            assert_eq!(sidebar[index]["size"]["type"], if id == expanded { "flex" } else { "fixed" });
-            if id != expanded { assert_eq!(sidebar[index]["size"]["value"], 2); }
+        for (index, id) in ["tags", "local", "remote", "commit"].into_iter().enumerate() {
+            assert_eq!(sidebar[index]["size"]["type"], if id == section { "flex" } else { "fixed" });
+            let footer_rows = if id == "commit" && actions_visible { 2 } else { 0 };
+            if id != section { assert_eq!(sidebar[index]["size"]["value"], 4 + 2 + footer_rows); }
         }
-        assert_eq!(sidebar[3]["size"], json!({"type":"fixed", "value":12}));
-        assert_eq!(sidebar[3]["node"], json!({"type":"pane_with_footer", "id":"commit", "footer":"commit-buttons", "rows":2}));
+        if actions_visible {
+            assert_eq!(sidebar[3]["node"], json!({"type":"pane_with_footer", "id":"commit", "footer":"commit-buttons", "rows":2}));
+        }
         assert_eq!(panel.focus.as_deref(), Some(section));
         assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
             Content::Text { document } if document.text == "retained draft")));
@@ -32,12 +43,85 @@ fn commit_window_stays_bounded_beside_one_reference_list() {
 
 fn deliver(state: &mut State, operation: &Value, reply: Reply, revision: Option<u64>) -> Option<Value> {
     let value = json!({"code":0,"truncated":false,"stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap(),"stderr":""});
-    state.receive(operation, &Ok(value), revision)
+    state.receive(operation, &Ok(value), revision, false)
 }
 
 fn snapshot() -> Snapshot {
     Snapshot { root: "C:/repos/project".into(), head: Some("a".repeat(40)), branch: Some("main".into()),
         references: vec![], files: vec![], remotes: vec![], upstream: None, merge: None }
+}
+
+/// Every reference leaf uses plugin artwork while typed-looking directory names stay generic.
+#[test]
+fn reference_tree_uses_plugin_svg_and_host_folders() {
+    let mut snapshot = snapshot();
+    snapshot.references = [(ReferenceKind::Tag, "v1.0"), (ReferenceKind::Local, "src/main"),
+        (ReferenceKind::Remote, "origin/src/main")].into_iter().map(|(kind, display)| Reference {
+            name: format!("refs/{kind:?}/{display}"), display: display.into(), kind,
+            oid: "a".repeat(40), upstream: None, current: kind == ReferenceKind::Local,
+        }).collect();
+    let mut state = State { opened: true, ..State::default() };
+    state.update_snapshot(snapshot);
+    let panel = state.panel();
+    panel.validate().unwrap();
+    assert_eq!(panel.svg_icons.len(), 2);
+    assert!(panel.svg_icons["tag"].contains("#e7bd6f"));
+    assert!(panel.svg_icons["branch"].contains("#8ddac0"));
+    for id in ["tags", "local", "remote"] {
+        let Content::List { rows, .. } = &panel.panes.iter().find(|p| p.id == id).unwrap().content else { panic!() };
+        for row in rows {
+            if row.expanded.is_some() {
+                assert_eq!(row.icon, Some(nanobug_plugin_sdk::panel::HostIcon::Folder));
+                assert!(row.svg_icon.is_none());
+            } else {
+                assert_eq!(row.svg_icon.as_deref(), Some(if id == "tags" { "tag" } else { "branch" }));
+                assert!(row.icon.is_none());
+            }
+        }
+    }
+}
+
+/// Feedback floats above stable content and ordinary navigation cannot replay an old warning.
+#[test]
+fn feedback_uses_revisioned_notices_without_content_status_rows() {
+    let mut state = State { opened: true, page: Page::Work, ..State::default() };
+    let first = state.handle(input(PluginEvent::Ui { action: "commit".into(), argument: json!({}) }, ""));
+    let first = first.surface.unwrap().panel.unwrap();
+    let notice = first.notice.as_ref().expect("empty selection warning");
+    assert!(notice.message.contains("勾选"));
+    assert!(!first.panes.iter().any(|pane| matches!(&pane.content, Content::Label { text } if text.contains(&notice.message))));
+    assert!(!first.panes.iter().any(|pane| ["operation-status", "work-status", "merge-status"].contains(&pane.id.as_str())));
+    let second = state.handle(input(PluginEvent::Ui { action: "select".into(), argument: json!({"pane":"work-files","id":"unstaged:file.rs"}) }, ""));
+    let second = second.surface.unwrap().panel.unwrap();
+    assert_eq!(second.notice.as_ref().unwrap().id, notice.id);
+    assert_eq!(serde_json::to_value(&first.layout).unwrap(), serde_json::to_value(&second.layout).unwrap());
+    let repeated = state.handle(input(PluginEvent::Ui { action: "commit".into(), argument: json!({}) }, ""));
+    assert!(repeated.surface.unwrap().panel.unwrap().notice.unwrap().id > notice.id);
+}
+
+/// A read-only diff is transferred once per visible document, including after hiding and returning.
+#[test]
+fn diff_content_references_are_small_and_reset_when_panes_disappear() {
+    let mut state = State { opened: true, page: Page::Work, ..State::default() };
+    state.diff = Some(FileDiff { path: "large.rs".into(), source: DiffSource::Unstaged,
+        old: TextVersion { text: "let before = 1;\n".repeat(20_000), exists: true, mode: "100644".into() },
+        new: TextVersion { text: "let after = 2;\n".repeat(20_000), exists: true, mode: "100644".into() },
+        version: "v1".into(), rows: vec![], changes: vec![] });
+    let event = || input(PluginEvent::Ui { action: "select".into(), argument: json!({"pane":"work-files","id":"unstaged:large.rs"}) }, "");
+    let first = state.handle(event());
+    assert!(serde_json::to_vec(&first).unwrap().len() > 500_000);
+    let next = state.handle(event());
+    assert!(serde_json::to_vec(&next).unwrap().len() < 10_000);
+    for pane in &next.surface.unwrap().panel.unwrap().panes {
+        if ["new", "old"].contains(&pane.id.as_str()) {
+            assert!(matches!(&pane.content, Content::Text { document } if document.retain_content && document.text.is_empty()));
+        }
+    }
+    state.page = Page::History;
+    state.handle(event());
+    state.page = Page::Work;
+    let restored = state.handle(event());
+    assert!(serde_json::to_vec(&restored).unwrap().len() > 500_000);
 }
 
 fn merge_file() -> MergeFile {
@@ -96,23 +180,28 @@ fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
     panes.clear(); state.diff_panes(&mut panes);
     let Content::Text { document:staged } = &panes[0].content else { panic!("new text pane missing") };
     assert_ne!(first_id, staged.id, "same file/version with another source must replace the native document");
-    state.action("open-actual-file", &json!({}));
+    let opened = state.handle(input(PluginEvent::Ui { action: "open-actual-file".into(), argument: json!({}) }, ""));
     assert_eq!(state.open_file.as_ref().unwrap().path, "C:/repos/project/sub/file.txt");
+    let closing = opened.surface.unwrap().panel.unwrap();
+    assert!(closing.closed);
+    assert_eq!(closing.open_file.unwrap().path, "C:/repos/project/sub/file.txt");
 }
 
 #[test]
 fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
-    let mut state = State { page:Page::Detail, ..State::default() };
+    let mut state = State { opened:true, page:Page::Detail, ..State::default() };
     state.diff = Some(FileDiff { path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
         new:TextVersion { text:"new".into(), exists:true, mode:"100644".into() },
         old:TextVersion { text:"old".into(), exists:true, mode:"100644".into() }, version:"v".into(), rows:vec![], changes:vec![] });
     let detail = CommitDetail { commit:Commit { oid:"merge".into(), subject:"Merged".into(), message:"Merged".into(), author:"User".into(), time:"now".into(), references:"".into(), parents:vec!["first-parent".into(),"second-parent".into()] }, parent:1, files:vec![ChangedFile { path:"file.txt".into(), status:"M".into() }] };
     state.detail = Some(detail.clone());
     state.menu = Some(Menu { title:"Parents".into(), items:vec![], on_close:None });
-    state.action("parent", &json!({"parent":1}));
+    let mut diff = state.diff.clone().unwrap();
+    let request = state.action("parent", &json!({"parent":1})).unwrap();
+    assert_eq!(request, json!({"kind":"commit_preview","commit":"merge","parent":1,"path":"file.txt"}));
     assert!(state.menu.is_none());
-    let followup = deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail }, None).unwrap();
-    assert_eq!(followup, json!({"kind":"diff","path":"file.txt","source":{"kind":"history","commit":"merge","parent":1}}));
+    diff.source = DiffSource::History { commit:"merge".into(), parent:1 };
+    assert!(deliver(&mut state, &request, Reply::CommitPreview { detail, diff:Some(diff), diff_error:None }, None).is_none());
     assert!(state.panel().panes.iter().any(|pane| pane.id == "old" && pane.title.contains("父提交 2 · second-p")));
 }
 
@@ -125,25 +214,32 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
         parents: vec!["parent".into()] };
     let mut state = State { opened: true, page: Page::History, focus: "history".into(),
         history: vec![commit.clone()], message: String::new(), ..State::default() };
+    state.history_graph = graph::rows(&state.history).unwrap();
+    let graph = serde_json::to_value(&state.history_graph[0]).unwrap();
     state.selected.insert("history".into(), commit.oid.clone());
     let opened = state.handle(input(PluginEvent::Ui { action: "open-commit".into(),
         argument: json!({"pane":"history", "id":commit.oid}) }, ""));
     let panel = opened.surface.unwrap().panel.unwrap();
-    assert_eq!(panel.focus.as_deref(), Some("history-summary"), "loading must focus a visible pane so Escape remains available");
+    assert_eq!(panel.focus.as_deref(), Some("files"), "loading must focus the already visible file pane so Escape remains available");
     let wire = serde_json::to_value(&panel.layout).unwrap();
     let outer = &wire["children"][1]["node"];
     assert_eq!(outer["type"], "frame", "opening a commit must retain the enclosing history window, including while loading");
     assert_eq!(outer["title"], "提交历史");
-    assert_eq!(outer["child"]["children"][0]["node"]["id"], "history-summary");
-    assert_eq!(outer["child"]["children"][1]["node"]["type"], "inline");
+    assert_eq!(outer["child"]["type"], "expanded_row");
+    assert_eq!(outer["child"]["row"], "history-summary");
+    assert!(outer["child"]["next"].is_null());
+    assert_eq!(outer["child"]["child"]["type"], "split");
     assert!(state.message.is_empty(), "detail loading must not reserve a status row");
     let summary = panel.panes.iter().find(|pane| pane.id == "history-summary").unwrap();
     let summary = serde_json::to_value(&summary.content).unwrap();
-    assert_eq!(summary["header"].as_array().unwrap().len(), 4);
-    assert_eq!(summary["rows"][0]["columns"][0]["text"], commit.subject);
-    assert_eq!(summary["rows"][0]["columns"][1]["text"], commit.references);
-    assert_eq!(summary["rows"][0]["columns"][2]["text"], commit.author);
-    assert_eq!(summary["rows"][0]["columns"][3]["text"], commit.time);
+    assert_eq!(summary["header"].as_array().unwrap().len(), 5);
+    assert_eq!(summary["header"][0]["text"], "哈希");
+    assert_eq!(summary["rows"][0]["columns"][0]["text"], commit.oid.chars().take(8).collect::<String>());
+    assert_eq!(summary["rows"][0]["columns"][1]["text"], commit.subject);
+    assert_eq!(summary["rows"][0]["columns"][2]["text"], commit.references);
+    assert_eq!(summary["rows"][0]["columns"][3]["text"], commit.author);
+    assert_eq!(summary["rows"][0]["columns"][4]["text"], commit.time);
+    assert_eq!(summary["rows"][0]["graph"], graph);
     let detail = CommitDetail { commit, parent: 0,
         files: vec![ChangedFile { path: "src/file.rs".into(), status: "M".into() }] };
     state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"history-summary"}) }, ""));
@@ -156,9 +252,11 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     let panel = state.handle(input(PluginEvent::Ui { action:"open-file".into(),
         argument:json!({"pane":"files", "id":"src/file.rs"}) }, "")).surface.unwrap().panel.unwrap();
     let layout = serde_json::to_value(&panel.layout).unwrap();
-    let details = &layout["children"][1]["node"]["child"]["children"][1]["node"];
+    let details = &layout["children"][1]["node"]["child"]["child"];
     assert_eq!(details["type"], "split");
     assert_eq!(details["axis"], "horizontal");
+    assert!(panel.panes.iter().any(|pane| pane.id == "message" && matches!(&pane.content,
+        Content::Text { document } if document.presentation.soft_wrap && document.read_only)));
     assert!(!panel.panes.iter().any(|pane| pane.id == "operation-status"));
     let collapsed = state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"files"}) }, ""));
     let panel = collapsed.surface.unwrap().panel.unwrap();
@@ -167,4 +265,79 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     let history = panel.panes.iter().find(|pane| pane.id == "history").unwrap();
     assert!(matches!(&history.content, Content::List { selected: Some(id), .. } if id == "chosen"));
     assert!(!panel.panes.iter().any(|pane| pane.id == "history-summary"));
+}
+
+/// Full column data stays available to native truncation without carrying a second formatted copy.
+#[test]
+fn long_history_columns_preserve_metadata_with_bounded_wire_storage() {
+    let commit = Commit { oid: "12345678".repeat(5), subject: "合并多个分支并保留完整说明 ".repeat(1000),
+        message: String::new(), author: "开发者 · Author".into(), time: "2026-12-03 12:00:00".into(),
+        references: "HEAD -> main, origin/main, v1.0".into(), parents: vec![] };
+    let state = State { opened: true, page: Page::History, history: vec![commit.clone()], ..State::default() };
+    let panel = state.panel();
+    panel.validate().unwrap();
+    let Content::List { rows, .. } = &panel.panes.iter().find(|pane| pane.id == "history").unwrap().content else { panic!("history list") };
+    let row = &rows[0];
+    assert_eq!(row.id, commit.oid);
+    assert_eq!(row.columns.iter().map(|column| column.text.as_str()).collect::<Vec<_>>(),
+        ["12345678", commit.subject.as_str(), commit.references.as_str(), commit.author.as_str(), commit.time.as_str()]);
+    let metadata_bytes: usize = row.columns.iter().map(|column| column.text.len()).sum();
+    assert!(serde_json::to_vec(row).unwrap().len() < metadata_bytes + 1024,
+        "the table transport carries each long field once, with bounded structural overhead");
+}
+
+/// Paging follows the original tip and navigation never recomputes or drops the published graph.
+#[test]
+fn history_graph_is_cached_across_navigation_and_paging_uses_an_immutable_tip() {
+    let commit = |oid: &str, parents: &[&str]| Commit { oid: oid.into(), subject: oid.into(),
+        message: String::new(), author: "Author".into(), time: "2026-12-02 20:00:00".into(),
+        references: String::new(), parents: parents.iter().map(|parent| (*parent).into()).collect() };
+    let mut state = State { opened: true, ..State::default() };
+    state.action("enter-reference", &json!({"pane":"local", "id":"refs/heads/main"}));
+    deliver(&mut state, &json!({"kind":"history", "skip":0}), Reply::History {
+        commits: vec![commit("merge", &["first", "side"]), commit("first", &["root"])], more: true,
+    }, None);
+    let original = serde_json::to_value(&state.history_graph).unwrap();
+    state.action("select", &json!({"pane":"history", "id":"first"}));
+    let next = state.action("more-history", &json!({})).unwrap();
+    assert_eq!(next["reference"], "merge");
+    assert_eq!(next["skip"], 2);
+    assert_eq!(serde_json::to_value(&state.history_graph).unwrap(), original);
+    deliver(&mut state, &next, Reply::History {
+        commits: vec![commit("side", &["root"]), commit("root", &[])], more: false,
+    }, None);
+    assert_eq!(serde_json::to_value(&state.history_graph[..2]).unwrap(), original);
+    assert_eq!(state.history_graph.len(), state.history.len());
+    state.panel().validate().unwrap();
+    state.action("enter-reference", &json!({"pane":"local", "id":"refs/heads/other"}));
+    assert!(state.history_graph.is_empty());
+    assert!(state.history_tip.is_none());
+    assert!(!state.history_more);
+}
+
+/// Branch-name forms temporarily replace history without declaring an invisible snapshot pane.
+#[test]
+fn history_snapshot_survives_branch_prompt_edit_and_cancel() {
+    let mut state = State { opened: true, page: Page::History, history_revision: 1,
+        history: vec![Commit { oid: "root".into(), subject: "initial".into(), message: String::new(),
+            author: "Author".into(), time: "2026-12-02 20:00:00".into(), references: String::new(), parents: vec![] }],
+        ..State::default() };
+    state.history_graph = graph::rows(&state.history).unwrap();
+    let mut cache = nanobug_plugin_sdk::panel::ListSnapshotCache::default();
+    for (action, argument, prompted) in [
+        ("select", json!({"pane":"history","id":"root"}), false),
+        ("branch-name", json!({"title":"创建分支","text":"", "operation":{"kind":"create_branch"},"field":"name"}), true),
+        ("prompt-change", json!({"text":"feat/new-branch"}), true),
+        ("prompt-cancel", json!({}), false),
+    ] {
+        let output = state.handle(input(PluginEvent::Ui { action: action.into(), argument }, ""));
+        let mut panel = output.surface.unwrap().panel.unwrap();
+        panel.validate().unwrap();
+        assert_eq!(!panel.list_snapshots.contains_key("history"), prompted);
+        cache.resolve(&mut panel).unwrap();
+        if !prompted {
+            assert!(panel.panes.iter().any(|pane| pane.id == "history" && matches!(&pane.content,
+                Content::List { rows, selected: Some(id), .. } if rows.len() == 1 && id == "root" && rows[0].graph.is_some())));
+        }
+    }
 }

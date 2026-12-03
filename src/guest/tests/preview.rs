@@ -1,0 +1,201 @@
+//! Historical file selection previews data independently from inward/outward keyboard focus.
+
+use super::*;
+
+/// Model a selected commit with three files and one already loaded paired comparison.
+fn state() -> State {
+    let commit = Commit { oid: "a".repeat(40), subject: "selected".into(), message: "full".into(),
+        author: "User".into(), time: "2026-12-03 12:00:00".into(), references: String::new(),
+        parents: vec!["b".repeat(40), "c".repeat(40)] };
+    let mut state = State { opened: true, page: Page::Detail, focus: "history-summary".into(),
+        section: "remote".into(), reference_section: "remote".into(), history: vec![commit.clone()], ..State::default() };
+    state.selected.insert("history".into(), commit.oid.clone());
+    let detail = CommitDetail { commit, parent: 0, files: ["src/a.rs", "src/b.rs", "src/c.rs"].into_iter()
+        .map(|path| ChangedFile { path: path.into(), status: "M".into() }).collect() };
+    deliver(&mut state, &json!({"kind":"commit_preview"}),
+        Reply::CommitPreview { detail, diff: Some(diff("src/a.rs", 0)), diff_error: None }, None);
+    state
+}
+
+/// Build small immutable historical content with an explicit real parent identity.
+fn diff(path: &str, parent: usize) -> FileDiff {
+    FileDiff { path: path.into(), source: DiffSource::History { commit: "a".repeat(40), parent },
+        old: TextVersion { text: "old\n".into(), exists: true, mode: "100644".into() },
+        new: TextVersion { text: format!("new {path}\n"), exists: true, mode: "100644".into() },
+        version: format!("{path}:{parent}"), rows: vec![], changes: vec![] }
+}
+
+/// Exercise the public native-event path and reject malformed frames immediately.
+fn action(state: &mut State, pane: &str, name: &str, id: &str) -> Output {
+    let output = state.handle(input(PluginEvent::Ui { action: name.into(),
+        argument: json!({"pane":pane,"focus":pane,"id":id}) }, ""));
+    output.surface.as_ref().unwrap().panel.as_ref().unwrap().validate().unwrap();
+    output
+}
+
+/// Deliver the actual outstanding token, retaining normal stale-target and epoch rejection.
+fn response(state: &mut State, token: u32, reply: Reply) -> Output {
+    let output = state.handle(input(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+        token, value: Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap()})),
+    } }, ""));
+    output.surface.as_ref().unwrap().panel.as_ref().unwrap().validate().unwrap();
+    output
+}
+
+/// One real selection starts exactly one non-mutating helper query.
+fn select(state: &mut State, path: &str) -> u32 {
+    let output = action(state, "files", "select", path);
+    assert_eq!(output.services.len(), 1);
+    output.services[0].token
+}
+
+#[test]
+fn selecting_previews_enter_reuses_pending_and_escape_walks_out_without_late_focus() {
+    let mut state = state();
+    let epoch = state.epoch;
+    let token = select(&mut state, "src/b.rs");
+    assert_eq!(state.epoch, epoch, "file cursor reads must not cancel unrelated work");
+    assert!(state.diff.is_none(), "the old file must disappear immediately");
+    assert_eq!(state.focus, "files");
+    assert!(action(&mut state, "files", "select", "src/b.rs").services.is_empty());
+    assert!(action(&mut state, "files", "open-file", "src/b.rs").services.is_empty());
+    assert_eq!(state.focus, "new", "Enter enters the existing pane even while its text is loading");
+    action(&mut state, "new", "escape", "");
+    assert_eq!(state.focus, "files");
+    assert!(response(&mut state, token, Reply::Diff { diff: diff("src/b.rs", 0) }).services.is_empty());
+    assert_eq!(state.focus, "files");
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
+    assert!(action(&mut state, "files", "open-file", "src/b.rs").services.is_empty());
+    action(&mut state, "old", "escape", "");
+    assert_eq!(state.focus, "files");
+    action(&mut state, "files", "escape", "");
+    assert_eq!(state.focus, "history");
+    assert!(matches!(state.page, Page::History));
+    action(&mut state, "history", "escape", "");
+    assert_eq!(state.focus, "remote");
+    assert_eq!(state.selected["files"], "src/b.rs");
+    assert_eq!(state.selected["history"], "a".repeat(40));
+}
+
+#[test]
+fn rapid_selection_reuses_a_still_pending_target_and_ignores_other_results() {
+    let mut state = state();
+    let b = select(&mut state, "src/b.rs");
+    let c = select(&mut state, "src/c.rs");
+    assert!(action(&mut state, "files", "select", "src/b.rs").services.is_empty());
+    response(&mut state, c, Reply::Diff { diff: diff("src/c.rs", 0) });
+    assert!(state.diff.is_none());
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) });
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
+    assert_eq!(state.focus, "files");
+    assert!(state.pending.is_empty());
+}
+
+#[test]
+fn directory_selection_keeps_preview_and_late_files_cannot_replace_newer_content() {
+    let mut state = state();
+    let b = select(&mut state, "src/b.rs");
+    let c = select(&mut state, "src/c.rs");
+    response(&mut state, c, Reply::Diff { diff: diff("src/c.rs", 0) });
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) });
+    assert!(action(&mut state, "files", "select", "history-dir:src").services.is_empty());
+    assert!(action(&mut state, "files", "open-file", "history-dir:src").services.is_empty());
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/c.rs");
+    assert_eq!(state.focus, "files");
+    assert!(state.collapsed.contains("history-dir:src"));
+}
+
+#[test]
+fn leaving_files_discards_preview_results_without_reopening_detail() {
+    let mut state = state();
+    let b = select(&mut state, "src/b.rs");
+    action(&mut state, "files", "escape", "");
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) });
+    assert!(state.diff.is_none());
+    assert_eq!(state.focus, "history");
+    assert!(matches!(state.page, Page::History));
+}
+
+#[test]
+fn file_selection_during_parent_change_keeps_latest_path_in_either_response_order() {
+    for file_first in [false, true] {
+        let mut state = state();
+        let old = select(&mut state, "src/c.rs");
+        let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
+        assert_eq!(state.detail.as_ref().unwrap().parent, 1);
+        assert!(state.diff.is_none());
+        let b = select(&mut state, "src/b.rs");
+        assert_eq!(state.pending[&b].history_file.as_ref().unwrap().parent, 1);
+        let detail = state.detail.clone().unwrap();
+        if file_first { response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) }); }
+        response(&mut state, parent.services[0].token,
+            Reply::CommitPreview { detail, diff: Some(diff("src/c.rs", 1)), diff_error: None });
+        assert_eq!(state.selected["files"], "src/b.rs");
+        if !file_first {
+            assert!(state.diff.is_none(), "the older bundled file cannot flash while the latest file loads");
+            response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
+        }
+        response(&mut state, old, Reply::Diff { diff: diff("src/c.rs", 0) });
+        assert!(matches!(state.diff.as_ref().unwrap().source, DiffSource::History { parent: 1, .. }));
+        assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
+        assert_eq!(state.focus, "files");
+    }
+}
+
+#[test]
+fn pending_parent_preview_reuses_its_file_and_later_missing_path_falls_back() {
+    let mut state = state();
+    let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
+    assert!(action(&mut state, "files", "select", "src/a.rs").services.is_empty());
+    assert!(action(&mut state, "files", "open-file", "src/a.rs").services.is_empty());
+    assert_eq!(state.focus, "new");
+    action(&mut state, "new", "escape", "");
+    let b = select(&mut state, "src/b.rs");
+    let mut detail = state.detail.clone().unwrap();
+    detail.files.retain(|file| file.path == "src/a.rs");
+    response(&mut state, parent.services[0].token,
+        Reply::CommitPreview { detail, diff: Some(diff("src/a.rs", 1)), diff_error: None });
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
+    assert_eq!(state.selected["files"], "src/a.rs");
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/a.rs");
+    assert_eq!(state.focus, "files");
+}
+
+#[test]
+fn missing_latest_path_falls_back_to_the_nonfirst_file_already_returned_by_parent_query() {
+    let mut state = state();
+    let c = select(&mut state, "src/c.rs");
+    response(&mut state, c, Reply::Diff { diff: diff("src/c.rs", 0) });
+    let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
+    let b = select(&mut state, "src/b.rs");
+    let mut detail = state.detail.clone().unwrap();
+    detail.files.retain(|file| file.path != "src/b.rs");
+    response(&mut state, parent.services[0].token,
+        Reply::CommitPreview { detail, diff: Some(diff("src/c.rs", 1)), diff_error: None });
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
+    assert_eq!(state.selected["files"], "src/c.rs");
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/c.rs");
+    assert_eq!(state.focus, "files");
+}
+
+#[test]
+fn concurrent_refresh_updates_snapshot_without_replacing_the_new_file_target() {
+    let mut state = state();
+    let refresh = action(&mut state, "files", "refresh", "");
+    let b = select(&mut state, "src/b.rs");
+    response(&mut state, refresh.services[0].token,
+        Reply::Refreshed { snapshot: snapshot(), diff: Some(diff("src/a.rs", 0)), diff_error: None });
+    assert!(state.snapshot.is_some(), "cursor reads must not drop repository refreshes");
+    assert!(state.diff.is_none(), "an older refresh must not restore the previous file");
+    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) });
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
+}
+
+#[test]
+fn working_file_cursor_keeps_its_existing_explicit_preview_contract() {
+    let mut state = State { opened: true, page: Page::Work, focus: "work-files".into(), ..State::default() };
+    assert!(action(&mut state, "work-files", "select", "unstaged:file.rs").services.is_empty());
+    assert_eq!(state.focus, "work-files");
+    assert!(state.history_file.is_none());
+}

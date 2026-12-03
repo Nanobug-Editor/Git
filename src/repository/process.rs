@@ -12,6 +12,9 @@ use std::{
 pub(super) struct Git {
     executable: PathBuf,
     root: PathBuf,
+    /// Per-request accounting includes scoped workers without mixing independent tests.
+    #[cfg(test)]
+    commands: std::sync::atomic::AtomicUsize,
 }
 
 impl Git {
@@ -29,6 +32,8 @@ impl Git {
         Ok(Self {
             executable,
             root: root.to_path_buf(),
+            #[cfg(test)]
+            commands: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -46,6 +51,12 @@ impl Git {
     /// Canonical repository worktree for file snapshots and guarded result writes.
     pub(super) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Count actual subprocesses across this request's workers for query-budget regressions.
+    #[cfg(test)]
+    pub(super) fn command_count(&self) -> usize {
+        self.commands.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Resolve only a commit object, stopping options before user-supplied references.
@@ -87,6 +98,8 @@ impl Git {
         input: &[u8],
         index: Option<&Path>,
     ) -> Result<Vec<u8>, Failure> {
+        #[cfg(test)]
+        self.commands.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut command = Command::new(&self.executable);
         command
             .current_dir(&self.root)

@@ -17,6 +17,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("nanobug-plugin.toml", root.join("nanobug-plugin.toml")),
         ("keymaps.toml", root.join("keymaps.toml")),
         ("detect.js", root.join("detect.js")),
+        ("assets/icons/tag.svg", root.join("assets/icons/tag.svg")),
+        ("assets/icons/git-branch.svg", root.join("assets/icons/git-branch.svg")),
+        ("assets/icons/LUCIDE-LICENSE", root.join("assets/icons/LUCIDE-LICENSE")),
+        ("assets/icons/README.md", root.join("assets/icons/README.md")),
         (
             "nanobug_git_plugin.wasm",
             root.join("target/wasm32-unknown-unknown/release/nanobug_git_plugin.wasm"),

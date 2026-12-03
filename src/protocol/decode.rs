@@ -8,8 +8,12 @@ use serde::{Deserializer, de::Error};
 struct Fields {
     /// Discriminator selecting the result after its payload fields have been read.
     kind: String,
+    /// Fingerprint of the metadata inspected by a passive cache check.
+    fingerprint: Option<String>,
     /// Complete post-operation repository state.
     snapshot: Option<Snapshot>,
+    /// Selected named reference, absent when the repository has no committed history.
+    reference: Option<String>,
     /// Paired contents and alignment, allocated directly in their final form.
     diff: Option<FileDiff>,
     /// A failed comparison may accompany a successful refresh.
@@ -18,6 +22,8 @@ struct Fields {
     commits: Option<Vec<Commit>>,
     /// Whether another history page exists.
     more: Option<bool>,
+    /// Optional neighboring-page failure accompanying a valid selected commit detail.
+    history_error: Option<String>,
     /// Selected commit and parent-relative files.
     detail: Option<CommitDetail>,
     /// Human-readable operation result.
@@ -56,6 +62,13 @@ impl<'de> Deserialize<'de> for Reply {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = Fields::deserialize(deserializer)?;
         Ok(match fields.kind.as_str() {
+            "checked" => Self::Checked {
+                fingerprint: required(fields.fingerprint, "fingerprint")?,
+                snapshot: fields.snapshot,
+                commits: fields.commits,
+                more: required(fields.more, "more")?,
+                history_error: fields.history_error,
+            },
             "completed" => Self::Completed {
                 message: required(fields.message, "message")?,
                 commit: fields.commit,
@@ -70,6 +83,18 @@ impl<'de> Deserialize<'de> for Reply {
             "snapshot" => Self::Snapshot {
                 snapshot: required(fields.snapshot, "snapshot")?,
             },
+            "browse" => {
+                if fields.commits.is_none() && fields.history_error.is_none() {
+                    return Err(D::Error::custom("browse requires commits or history_error"));
+                }
+                Self::Browse {
+                    snapshot: required(fields.snapshot, "snapshot")?,
+                    reference: fields.reference,
+                    commits: fields.commits,
+                    more: required(fields.more, "more")?,
+                    history_error: fields.history_error,
+                }
+            },
             "refreshed" => Self::Refreshed {
                 snapshot: required(fields.snapshot, "snapshot")?,
                 diff: fields.diff,
@@ -79,8 +104,37 @@ impl<'de> Deserialize<'de> for Reply {
                 commits: required(fields.commits, "commits")?,
                 more: required(fields.more, "more")?,
             },
+            "history_detail" => {
+                if fields.commits.is_none() && fields.history_error.is_none() {
+                    return Err(D::Error::custom("history_detail requires commits or history_error"));
+                }
+                Self::HistoryDetail {
+                    commits: fields.commits,
+                    more: required(fields.more, "more")?,
+                    history_error: fields.history_error,
+                    detail: required(fields.detail, "detail")?,
+                }
+            },
             "commit_detail" => Self::CommitDetail {
                 detail: required(fields.detail, "detail")?,
+            },
+            "commit_preview" => Self::CommitPreview {
+                detail: required(fields.detail, "detail")?,
+                diff: fields.diff,
+                diff_error: fields.diff_error,
+            },
+            "history_preview" => {
+                if fields.commits.is_none() && fields.history_error.is_none() {
+                    return Err(D::Error::custom("history_preview requires commits or history_error"));
+                }
+                Self::HistoryPreview {
+                    commits: fields.commits,
+                    more: required(fields.more, "more")?,
+                    history_error: fields.history_error,
+                    detail: required(fields.detail, "detail")?,
+                    diff: fields.diff,
+                    diff_error: fields.diff_error,
+                }
             },
             "diff" => Self::Diff {
                 diff: required(fields.diff, "diff")?,

@@ -1,0 +1,313 @@
+//! Cold module restoration and bounded navigation use the real guest input/output contract.
+
+use super::*;
+
+fn enabled(event: PluginEvent) -> Input {
+    let mut input = input(event, "durable draft");
+    input.ui_state_enabled = true;
+    input
+}
+
+fn command(state: &mut State) -> Output {
+    state.handle(enabled(PluginEvent::Command { id: "git".into(), argument: Value::Null }))
+}
+
+fn seeded() -> (State, BTreeMap<String, Value>) {
+    let mut state = State::default();
+    let open = command(&mut state);
+    let mut snapshot = snapshot();
+    snapshot.references.push(Reference { name: "refs/heads/main".into(), display: "main".into(),
+        oid: "a".repeat(40), kind: ReferenceKind::Local, current: true, upstream: None });
+    let commit = Commit { oid: "a".repeat(40), subject: "Subject".into(), message: "".into(),
+        author: "Author".into(), time: "now".into(), references: "main".into(), parents: vec![] };
+    let reply = Reply::Browse { snapshot, reference: Some("refs/heads/main".into()),
+        commits: Some(vec![commit]), more: false, history_error: None };
+    let output = state.handle(enabled(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+        token: open.services[0].token, value: Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap()})) } }));
+    assert!(output.ui_state.contains_key("git.data"));
+    assert!(output.ui_state.contains_key("git.navigation"));
+    (state, output.ui_state)
+}
+
+fn restored(values: BTreeMap<String, Value>) -> (State, Output) {
+    let mut state = State::default();
+    let mut input = enabled(PluginEvent::Open);
+    input.ui_state = Some(nanobug_plugin_sdk::ui_state::Snapshot { values });
+    let output = state.handle(input);
+    (state, output)
+}
+
+#[test]
+fn cold_restore_prepares_closed_full_baselines_and_open_reuses_them() {
+    let (_, saved) = seeded();
+    let (mut state, loaded) = restored(saved);
+    assert!(loaded.services.is_empty(), "restore itself never queries Git");
+    let panel = loaded.surface.unwrap().panel.unwrap();
+    panel.validate().unwrap();
+    assert!(panel.closed);
+    assert!(!panel.list_snapshots["local"].retain_rows);
+    assert!(!panel.list_snapshots["history"].retain_rows);
+    assert_eq!(state.history.len(), 1);
+    assert!(state.cached_mutable);
+    let opened = command(&mut state);
+    let panel = opened.surface.unwrap().panel.unwrap();
+    panel.validate().unwrap();
+    assert!(!panel.closed);
+    assert!(panel.list_snapshots.values().all(|snapshot| snapshot.retain_rows));
+    assert!(opened.ui_state.is_empty());
+    assert_eq!(state.draft, "durable draft");
+}
+
+#[test]
+fn cold_open_retains_current_draft_revision_focus_and_language() {
+    let (mut before, mut saved) = seeded();
+    before.commit_expanded = true;
+    before.focus("obsolete-pane");
+    before.persist_data = true;
+    saved.extend(before.checkpoint_patch());
+    let mut state = State::default();
+    let mut open = enabled(PluginEvent::Open);
+    open.draft = "当前未提交的草稿".into();
+    open.ui_state = Some(nanobug_plugin_sdk::ui_state::Snapshot { values: saved });
+    open.viewport = Some(serde_json::from_value(json!({"id":1,"width":1200.0,"height":800.0,"scale":1.0,
+        "appearance":{"language":"en","font_size":14.0,"user_scale":1.0,
+            "colors":{"background":0,"text":0,"muted":0,"accent":0,"selection":0,"warning":0}}})).unwrap());
+    let output = state.handle(open);
+    assert!(output.services.is_empty());
+    assert!(output.ui_state.is_empty());
+    let panel = output.surface.unwrap().panel.unwrap();
+    panel.validate().unwrap();
+    assert_eq!(panel.revision, state.revision);
+    assert_eq!(panel.focus.as_deref(), Some("local"));
+    assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
+        Content::Text { document } if document.text == "当前未提交的草稿" && document.revision == state.draft_revision)));
+    assert!(panel.panes.iter().any(|pane| pane.id == "commit-buttons" && matches!(&pane.content,
+        Content::Buttons { items } if items[0].label == "&Commit")));
+    assert!(panel.panes.iter().any(|pane| pane.id == "history" && matches!(&pane.content,
+        Content::List { rows, .. } if rows.len() == 1 && rows[0].columns[1].text == "Subject")));
+}
+
+#[test]
+fn navigation_patches_never_rewrite_repository_or_document_data() {
+    let (mut state, _) = seeded();
+    let selected = state.handle(enabled(PluginEvent::Ui { action: "select".into(),
+        argument: json!({"pane":"history","id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}) }));
+    assert_eq!(selected.ui_state.keys().map(String::as_str).collect::<Vec<_>>(), ["git.navigation"]);
+    assert!(state.handle(enabled(PluginEvent::Layout)).ui_state.is_empty());
+    let closed = command(&mut state);
+    let panel = closed.surface.unwrap().panel.unwrap();
+    assert!(panel.closed && panel.list_snapshots["history"].retain_rows);
+    let opened = command(&mut state);
+    assert!(opened.ui_state.is_empty());
+    assert!(opened.surface.unwrap().panel.unwrap().list_snapshots["history"].retain_rows);
+}
+
+#[test]
+fn corrupt_or_incompatible_checkpoint_falls_back_without_panics() {
+    let (_, saved) = seeded();
+    for bad in [json!(null), json!({"version":999}), json!("invalid")] {
+        let mut values = saved.clone();
+        values.insert("git.data".into(), bad);
+        let (mut state, _) = restored(values);
+        assert!(state.snapshot.is_none());
+        assert_eq!(command(&mut state).services.len(), 1);
+    }
+    let mut values = saved;
+    let mut chunk: Value = serde_json::from_str(values["git.history.0"].as_str().unwrap()).unwrap();
+    chunk["commits"][0]["oid"] = json!("中文中文中文");
+    values.insert("git.history.0".into(), Value::String(chunk.to_string()));
+    assert!(restored(values).0.snapshot.is_none());
+}
+
+#[test]
+fn restored_navigation_never_revives_pending_operations_or_commit_selection() {
+    let (mut state, mut saved) = seeded();
+    state.focus("history");
+    state.menu = Some(Menu { title: "old menu".into(), items: vec![], on_close: None });
+    state.recovery_required = true;
+    state.persist_data = true;
+    saved.extend(state.checkpoint_patch());
+    let (state, _) = restored(saved);
+    assert_eq!(state.focus, "history");
+    assert!(state.menu.is_none() && state.pending.is_empty() && state.selections.is_empty());
+    assert!(!state.recovery_required);
+    assert!(state.draft_edit.is_none() && state.open_file.is_none());
+}
+
+/// Complete a real background token using the same transport envelope as the native helper.
+fn checked(state: &mut State, token: u32, snapshot: Option<Snapshot>, commits: Option<Vec<Commit>>) -> Output {
+    let fingerprint = snapshot.as_ref().map(snapshot_fingerprint).unwrap_or_else(|| state.snapshot_fingerprint.clone());
+    let reply = Reply::Checked { fingerprint, snapshot, commits, more: false, history_error: None };
+    state.handle(enabled(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+        token, value: Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap()})) } }))
+}
+
+#[test]
+fn unchanged_background_check_keeps_baselines_without_rewriting_large_cache() {
+    let (_, saved) = seeded();
+    let (mut state, _) = restored(saved);
+    let open = command(&mut state);
+    let Service::RunToolInput { stdin, .. } = &open.services[0].operation else { panic!("check") };
+    let operation: Value = serde_json::from_str(stdin).unwrap();
+    assert_eq!(operation["operation"]["kind"], "check");
+    assert!(stdin.len() < 512, "checks carry only fingerprint and reference identity");
+    let output = checked(&mut state, open.services[0].token, None, None);
+    assert!(output.ui_state.is_empty());
+    assert!(!state.cached_mutable);
+    let panel = output.surface.unwrap().panel.unwrap();
+    assert!(panel.list_snapshots.values().all(|snapshot| snapshot.retain_rows));
+    assert_eq!(state.focus, "local");
+}
+
+#[test]
+fn changed_background_data_updates_cached_history_without_stealing_focus() {
+    let (_, saved) = seeded();
+    let (mut state, _) = restored(saved);
+    let open = command(&mut state);
+    state.handle(enabled(PluginEvent::Ui { action: "section".into(), argument: json!({"section":"tags"}) }));
+    let mut snapshot = state.snapshot.clone().unwrap();
+    snapshot.references[0].oid = "b".repeat(40);
+    let mut commit = state.history[0].clone();
+    commit.oid = "b".repeat(40);
+    let output = checked(&mut state, open.services[0].token, Some(snapshot), Some(vec![commit]));
+    output.surface.unwrap().panel.unwrap().validate().unwrap();
+    assert_eq!(state.history_tip.as_deref(), Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"));
+    assert_eq!(state.focus, "tags");
+    assert!(output.ui_state.contains_key("git.data"));
+}
+
+/// Produce a historical preview ready for both legacy and compact checkpoint transport tests.
+fn previewed() -> (State, BTreeMap<String, Value>) {
+    let (mut state, mut saved) = seeded();
+    state.page = Page::Detail;
+    state.focus("new");
+    let commit = state.history[0].clone();
+    state.selected.insert("history".into(), commit.oid.clone());
+    state.selected.insert("files".into(), "src/a.rs".into());
+    state.detail = Some(CommitDetail { commit: commit.clone(), parent: 0,
+        files: vec![ChangedFile { path: "src/a.rs".into(), status: "A".into() }] });
+    state.diff = Some(FileDiff { path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
+        old: TextVersion { text: String::new(), exists: false, mode: "100644".into() },
+        new: TextVersion { text: "let value = 42;\n".into(), exists: true, mode: "100644".into() },
+        version: "immutable".into(), rows: vec![], changes: vec![] });
+    state.persist_data = true;
+    saved.extend(state.checkpoint_patch());
+    assert!(saved["git.diff"].is_string());
+    assert!(saved["git.data"].get("diff").is_none());
+    (state, saved)
+}
+
+#[test]
+fn immutable_diff_restores_complete_once_then_retains_documents_on_open() {
+    let (_, saved) = previewed();
+    let (mut restored, output) = restored(saved);
+    let panel = output.surface.unwrap().panel.unwrap();
+    let Content::Text { document } = &panel.panes.iter().find(|pane| pane.id == "new").unwrap().content else { panic!("document") };
+    assert!(!document.retain_content);
+    assert_eq!(document.text, "let value = 42;\n");
+    let identity = document.id.clone();
+    assert_eq!(restored.focus, "new");
+    let panel = command(&mut restored).surface.unwrap().panel.unwrap();
+    let Content::Text { document } = &panel.panes.iter().find(|pane| pane.id == "new").unwrap().content else { panic!("document") };
+    assert!(document.retain_content);
+    assert_eq!(document.id, identity);
+    assert!(document.text.is_empty());
+}
+
+#[test]
+fn metadata_changes_do_not_reserialize_unchanged_diff_and_removal_is_explicit() {
+    let (_, mut saved) = previewed();
+    let (mut state, _) = restored(saved.clone());
+    let opened = command(&mut state);
+    let mut snapshot = state.snapshot.clone().unwrap();
+    snapshot.references[0].upstream = Some("origin/main".into());
+    let output = checked(&mut state, opened.services[0].token, Some(snapshot), None);
+    assert!(output.ui_state.contains_key("git.data"));
+    assert!(output.ui_state.contains_key("git.repo"), "changed snapshot metadata has its own checkpoint");
+    assert!(!output.ui_state.contains_key("git.diff"));
+    saved.extend(output.ui_state);
+    assert_eq!(restored(saved).0.diff.unwrap().new.text, "let value = 42;\n");
+    state.diff = None;
+    state.persist_data = true;
+    assert_eq!(state.checkpoint_patch()["git.diff"], Value::Null);
+    state.persist_data = true;
+    assert!(!state.checkpoint_patch().contains_key("git.diff"));
+}
+
+#[test]
+fn history_updates_reuse_repository_metadata_and_compact_graphs_remain_exact() {
+    let (mut state, saved) = seeded();
+    assert!(saved["git.repo"].is_string());
+    assert!(saved["git.data"].get("snapshot").is_none());
+    assert!(saved["git.data"].get("references").is_none());
+    let chunk: Value = serde_json::from_str(saved["git.history.0"].as_str().unwrap()).unwrap();
+    assert!(chunk["compact_graph"][0].is_array());
+    assert!(chunk.get("graph").is_none());
+    state.persist_data = true;
+    let patch = state.checkpoint_patch();
+    assert!(!patch.contains_key("git.repo"), "history and diff data do not serialize unchanged repository trees");
+    assert!(!patch.contains_key("git.history.0"));
+    let (restored, _) = restored(saved);
+    assert_eq!(serde_json::to_value(restored.history_graph).unwrap(), serde_json::to_value(state.history_graph).unwrap());
+}
+
+#[test]
+fn legacy_repository_and_object_graph_chunks_restore_without_eager_rewrite() {
+    let (state, mut saved) = seeded();
+    let mut repo: Value = serde_json::from_str(saved.remove("git.repo").unwrap().as_str().unwrap()).unwrap();
+    let data = saved.get_mut("git.data").unwrap().as_object_mut().unwrap();
+    data.insert("snapshot".into(), repo["snapshot"].take());
+    data.insert("references".into(), repo["references"].take());
+    let encoded = json!({"commits":state.history,"graph":state.history_graph}).to_string();
+    saved.insert("git.history.0".into(), Value::String(encoded));
+    let (mut state, loaded) = restored(saved.clone());
+    assert_eq!(state.history.len(), 1);
+    assert!(loaded.ui_state.is_empty(), "reading legacy cache never writes a large eager migration");
+    state.persist_data = true;
+    let migrated = state.checkpoint_patch();
+    assert!(migrated["git.repo"].is_string());
+    assert!(migrated["git.data"].get("snapshot").is_none());
+    assert!(!migrated.contains_key("git.history.0"), "unchanged legacy chunks remain readable without rewrite");
+    saved.extend(migrated);
+    assert_eq!(restored(saved).0.history.len(), 1);
+}
+
+#[test]
+fn legacy_embedded_diff_migrates_before_the_inline_copy_is_removed() {
+    let (_, mut saved) = previewed();
+    let encoded = saved.remove("git.diff").unwrap();
+    saved.get_mut("git.data").unwrap()["diff"] = serde_json::from_str(encoded.as_str().unwrap()).unwrap();
+    let (mut state, _) = restored(saved.clone());
+    assert!(state.diff.is_some());
+    state.persist_data = true;
+    let migrated = state.checkpoint_patch();
+    assert!(migrated["git.diff"].is_string());
+    assert!(migrated["git.data"].get("diff").is_none());
+    saved.extend(migrated);
+    assert_eq!(restored(saved).0.diff.unwrap().new.text, "let value = 42;\n");
+}
+
+#[test]
+fn unfinished_navigation_never_labels_old_data_as_the_new_commit_or_branch() {
+    let (mut state, mut saved) = seeded();
+    let original = state.history[0].clone();
+    state.detail = Some(CommitDetail { commit: original, parent: 0, files: vec![] });
+    state.persist_data = true;
+    saved.extend(state.checkpoint_patch());
+    state.page = Page::Detail;
+    state.selected.insert("history".into(), "b".repeat(40));
+    state.focus("new");
+    saved.extend(state.checkpoint_patch());
+    let (restored, output) = restored(saved.clone());
+    assert!(restored.page == Page::History && restored.detail.is_none() && restored.diff.is_none());
+    assert_eq!(restored.focus, "history");
+    output.surface.unwrap().panel.unwrap().validate().unwrap();
+    state.start_history("refs/heads/new-branch".into());
+    saved.extend(state.checkpoint_patch());
+    let (restored, output) = self::restored(saved);
+    assert!(restored.history.is_empty() && restored.history_tip.is_none());
+    assert_eq!(restored.history_ref, "refs/heads/new-branch");
+    output.surface.unwrap().panel.unwrap().validate().unwrap();
+}

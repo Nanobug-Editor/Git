@@ -28,7 +28,7 @@ pub(super) fn files(git: &Git) -> Result<(Vec<PendingFile>, Vec<String>), Failur
                 continue;
             }
             files.push(PendingFile {
-                version: diff::fingerprint(git, &item.path)?,
+                version: String::new(),
                 path: item.path,
                 status: item.status,
                 source: source.clone(),
@@ -50,9 +50,13 @@ pub(super) fn files(git: &Git) -> Result<(Vec<PendingFile>, Vec<String>), Failur
                 path: path.into(),
                 status: "A".into(),
                 source: DiffSource::Unstaged,
-                version: diff::fingerprint(git, path)?,
+                version: String::new(),
             });
         }
+    }
+    let versions = diff::fingerprints(git, files.iter().map(|file| file.path.as_str()))?;
+    for file in &mut files {
+        file.version = versions[&file.path].clone();
     }
     Ok((files, conflicts))
 }
@@ -91,4 +95,62 @@ pub(super) fn stage(git: &Git, path: &str, version: &str, stage: bool) -> Result
         },
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::Path, process::Command};
+
+    /// Run setup commands against the disposable worktree, independent of the measured helper.
+    fn setup(root: &Path, args: &[&str]) {
+        let result = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+
+    /// Snapshot freshness must scale by query batches while retaining both changed layers.
+    #[test]
+    fn many_pending_files_share_git_queries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        setup(root, &["init", "-b", "main"]);
+        setup(root, &["config", "user.name", "Snapshot Test"]);
+        setup(root, &["config", "user.email", "snapshot@example.invalid"]);
+        for file in 0..144 {
+            fs::write(root.join(format!("file-{file:03}.txt")), "initial\n").unwrap();
+        }
+        setup(root, &["add", "."]);
+        setup(root, &["commit", "-m", "initial"]);
+        for file in 0..144 {
+            fs::write(root.join(format!("file-{file:03}.txt")), "changed\n").unwrap();
+        }
+        let executable = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|path| path.join(if cfg!(windows) { "git.exe" } else { "git" }))
+            .find(|path| path.is_file())
+            .unwrap();
+        let git = Git::new(root, &executable.to_string_lossy()).unwrap();
+        let before = git.command_count();
+        let started = std::time::Instant::now();
+        let (files, conflicts) = files(&git).unwrap();
+        let calls = git.command_count() - before;
+        eprintln!(
+            "144 pending files: {calls} Git commands, {:?}",
+            started.elapsed()
+        );
+        assert_eq!(files.len(), 144);
+        assert!(conflicts.is_empty());
+        assert!(files.iter().all(|file| file.version.len() == 64));
+        assert!(
+            calls <= 16,
+            "snapshot dispatched {calls} Git commands for 144 files"
+        );
+    }
 }

@@ -1,6 +1,6 @@
 name = "Git"
 id = "git"
-version = "0.1.8"
+version = "0.1.26"
 description = "Native Git history, selective commits and three-way merge resolution."
 permissions = ["read_project", "run_tool"]
 keymaps = "keymaps.toml"
@@ -9,7 +9,8 @@ keymaps = "keymaps.toml"
 nanobug = "^0.1.1"
 
 [experiments]
-native_panel = "native-panel-2026-12-01-4"
+ui_state = "ui-state-1"
+native_panel = "native-panel-2026-12-03-5"
 
 [[modules]]
 id = "git"
