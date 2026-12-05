@@ -112,6 +112,8 @@ impl Git {
             ])
             .args(args)
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Passive status queries must not refresh index metadata and trigger their own watch.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

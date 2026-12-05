@@ -9,6 +9,7 @@ mod loading;
 mod preview;
 mod persistence;
 mod pagination;
+mod file_changes;
 
 fn input(event: PluginEvent, draft: &str) -> Input {
     serde_json::from_value(json!({"event":event,"document":null,"settings":{"git-path":"C:/Git/git.exe"},"draft":draft})).unwrap()

@@ -159,6 +159,8 @@ struct State {
     next_token: u32,
     epoch: u64,
     pending: BTreeMap<u32, Pending>,
+    /// Retain one repair request while an existing read or explicit write is outstanding.
+    disk_refresh: bool,
     /// Persistent selections are separate from the native cursor and Visual mode.
     selections: BTreeMap<String, Selection>,
     /// Only successful local commits propose clearing the exact submitted draft.
@@ -191,7 +193,7 @@ impl Default for State {
             history_revision: 0, published_history_revision: None, history_publish_ready: true,
             history_more: false, history_ref: String::new(), history_tip: None, detail: None, diff: None, history_file: None,
             message: String::new(), notice: None, notice_revision: 0, published_documents: BTreeMap::new(), draft: String::new(),
-            menu: None, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(),
+            menu: None, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), disk_refresh: false,
             selections: BTreeMap::new(), draft_edit: None,
             draft_revision: 0, prompt: None, open_file: None, merge_file: None,
             merge_revision: 0, merge_native_revision: 0, merge_expected_revision: None, merge_block: 0,
@@ -217,6 +219,7 @@ impl State {
         self.draft = input.draft.clone();
         let mut operation = None;
         match &input.event {
+            PluginEvent::FilesChanged { .. } => self.disk_refresh = true,
             PluginEvent::Command { .. } => {
                 self.open_file = None;
                 self.opened = !self.opened;
@@ -243,6 +246,13 @@ impl State {
                 self.message = "Git 路径已应用；按刷新读取仓库。".into();
             }
             _ => {}
+        }
+        if self.disk_refresh && self.opened && self.pending.is_empty() && operation.is_none() {
+            // Fixed historical comparisons and editable merge results retain their captured content.
+            operation = Some(if self.merge_file.is_some() || self.page == Page::Detail {
+                json!({"kind":"snapshot"})
+            } else { self.refresh_operation() });
+            self.disk_refresh = false;
         }
         if operation.is_some() && matches!(&input.event, PluginEvent::ServiceResult { .. }) {
             // Completed warnings survive the next passive read, whose loading state has no message.
@@ -326,6 +336,11 @@ impl State {
         };
         localization::panel(&mut panel, input.viewport.and_then(|viewport| viewport.appearance).map(|appearance| appearance.language).unwrap_or(nanobug_plugin_sdk::canvas::Language::SimplifiedChinese));
         Output {
+            file_subscriptions: (input.file_changes_contract.as_deref() == Some(nanobug_plugin_sdk::files::CONTRACT)).then(|| {
+                if self.opened { vec![nanobug_plugin_sdk::files::Watch {
+                    path: ".".into(), recursive: true, kinds: vec![], exclude: vec![],
+                }] } else { vec![] }
+            }),
             surface: Some(GridSurface { title: "Git".into(), panel: Some(panel), ..Default::default() }),
             services,
             draft_edit: self.draft_edit.take(),

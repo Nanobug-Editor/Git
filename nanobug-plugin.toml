@@ -9,6 +9,7 @@ keymaps = "keymaps.toml"
 nanobug = "^0.1.1"
 
 [experiments]
+file_changes = "file-changes-2026-12-05-1"
 ui_state = "ui-state-1"
 native_panel = "native-panel-2026-12-03-5"
 
