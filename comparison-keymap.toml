@@ -1,0 +1,3 @@
+# Scoped to the two comparison text panes; dispatched by the host native panel.
+key = "Alt+z"
+context = 3

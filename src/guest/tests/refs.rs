@@ -1,7 +1,7 @@
 //! Reference snapshots keep tree navigation cheap without sharing stale host baselines.
 
 use super::*;
-use nanobug_plugin_sdk::panel::{ListSnapshotCache, Panel, Row};
+use nanobug_plugin_sdk::panel::{ListSnapshotCache, Panel};
 
 /// Include nested branch folders and a slash-bearing tag to exercise their distinct tree rules.
 fn fixture(root: &str) -> Snapshot {
@@ -52,7 +52,7 @@ fn resolve(mut panel: Panel, cache: &mut ListSnapshotCache) -> Panel {
 }
 
 /// Read a complete tree after transport resolution.
-fn rows<'a>(panel: &'a Panel, id: &str) -> &'a [Row] {
+fn rows<'a>(panel: &'a Panel, id: &str) -> &'a nanobug_plugin_sdk::panel::Rows {
     let Content::List { rows, .. } = &panel.panes.iter().find(|pane| pane.id == id).unwrap().content
         else { panic!("reference list") };
     rows
@@ -89,6 +89,48 @@ fn open(snapshot: Snapshot) -> (State, ListSnapshotCache, Panel) {
     }
     let baseline = resolve(baseline, &mut cache);
     (state, cache, baseline)
+}
+
+#[test]
+fn current_remote_marker_matches_tracking_ref_without_guessing_names_or_oids() {
+    for (upstream, checked_out, expected) in [
+        (Some("refs/remotes/origin/team/topic"), true, Some("refs/remotes/origin/team/topic")),
+        (Some("refs/remotes/origin/main"), true, Some("refs/remotes/origin/main")),
+        (None, true, None),
+        (Some("refs/remotes/missing/main"), true, None),
+        (Some("refs/heads/feat/topic"), true, None),
+        (Some("refs/remotes/origin/main"), false, None),
+    ] {
+        // Every fixture ref has the same OID; the tracked remote may have a different name.
+        let mut snapshot = fixture("C:/repos/tracking");
+        let local = snapshot.references.iter_mut().find(|reference| reference.current).unwrap();
+        local.upstream = upstream.map(str::to_owned);
+        local.current = checked_out;
+        let (_, _, panel) = open(snapshot);
+        let marked = rows(&panel, "remote").iter().filter(|row| row.current)
+            .map(|row| row.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(marked, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(rows(&panel, "local").iter().filter(|row| row.current).count(), usize::from(checked_out));
+        assert!(rows(&panel, "tags").iter().all(|row| !row.current));
+    }
+}
+
+#[test]
+fn restoring_older_reference_trees_recomputes_remote_markers() {
+    let mut snapshot = fixture("C:/repos/cached-tracking");
+    snapshot.references.iter_mut().find(|reference| reference.current).unwrap().upstream =
+        Some("refs/remotes/origin/main".into());
+    let (mut state, _, _) = open(snapshot);
+    let mut cached = serde_json::to_value(&state.references).unwrap();
+    for collection in ["all", "rows"] {
+        for row in cached["remote"][collection].as_array_mut().unwrap() {
+            row["current"] = json!(false);
+        }
+    }
+    state.references = serde_json::from_value(cached).unwrap();
+    state.references.restore(&state.collapsed, &state.snapshot.as_ref().unwrap().references);
+    assert!(state.references.get("remote").unwrap().rows.iter()
+        .any(|row| row.id == "refs/remotes/origin/main" && row.current));
 }
 
 #[test]
@@ -158,7 +200,9 @@ fn assert_reference_history_request(output: &Output, reference: &str) {
     assert_eq!(output.services.len(), 1, "Enter must issue a history read for {reference}");
     let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("helper operation") };
     let request: Value = serde_json::from_str(stdin).unwrap();
-    assert_eq!(request["operation"], json!({"kind":"history","reference":reference,"skip":0,"limit":200}));
+    assert_eq!(request["operation"]["kind"], "history_delta");
+    assert_eq!(request["operation"]["reference"], reference);
+    assert!(request["operation"]["known"].is_array());
 }
 
 #[test]

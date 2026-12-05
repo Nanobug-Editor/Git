@@ -50,6 +50,30 @@ fn select(state: &mut State, path: &str) -> u32 {
     output.services[0].token
 }
 
+/// Entering either diff keeps the source file visibly selected while the editor owns focus.
+#[test]
+fn entering_diff_retains_the_selected_file_background() {
+    let mut state = state();
+    let entered = action(&mut state, "files", "open-file", "src/a.rs").surface.unwrap().panel.unwrap();
+    assert_eq!(entered.focus.as_deref(), Some("new"));
+    assert_eq!(entered.retained_selections, ["remote", "files"]);
+    assert!(entered.panes.iter().any(|pane| pane.id == "files" && matches!(&pane.content,
+        Content::List { selected: Some(id), .. } if id == "src/a.rs")));
+    state.focus = "old".into();
+    assert_eq!(state.panel().retained_selections, ["remote", "files"]);
+    let returned = action(&mut state, "old", "escape", "").surface.unwrap().panel.unwrap();
+    assert_eq!(returned.focus.as_deref(), Some("files"));
+    assert!(returned.retained_selections.contains(&"files".into()));
+    let history = action(&mut state, "files", "escape", "").surface.unwrap().panel.unwrap();
+    assert_eq!(history.retained_selections, ["remote"]);
+
+    state.page = Page::Work;
+    state.section = "commit".into();
+    state.focus = "new".into();
+    state.selected.insert("work-files".into(), "unstaged:file.rs".into());
+    assert_eq!(state.panel().retained_selections, ["work-files"]);
+}
+
 #[test]
 fn selecting_previews_enter_reuses_pending_and_escape_walks_out_without_late_focus() {
     let mut state = state();
@@ -76,6 +100,53 @@ fn selecting_previews_enter_reuses_pending_and_escape_walks_out_without_late_foc
     assert_eq!(state.focus, "remote");
     assert_eq!(state.selected["files"], "src/b.rs");
     assert_eq!(state.selected["history"], "a".repeat(40));
+}
+
+/// File cursors and directory folds reuse full host rows; new details publish a fresh baseline.
+#[test]
+fn changed_file_tree_reuses_immutable_rows_and_filters_old_directory_folds() {
+    let mut state = state();
+    let mut cache = panel::ListSnapshotCache::default();
+    let mut first = action(&mut state, "files", "select", "src/a.rs").surface.unwrap().panel.unwrap();
+    let revision = first.list_snapshots["files"].revision;
+    assert!(!first.list_snapshots["files"].retain_rows);
+    cache.resolve(&mut first).unwrap();
+    let full_rows = first.panes.iter().find_map(|pane| match &pane.content {
+        Content::List { rows, .. } if pane.id == "files" => Some(rows.clone()), _ => None,
+    }).unwrap();
+    for (pane, name, id) in [("files", "open-file", "src/a.rs"), ("new", "escape", ""),
+        ("files", "select", "src/b.rs"), ("files", "open-file", "history-dir:src"),
+        ("files", "open-file", "history-dir:src")] {
+        let mut frame = action(&mut state, pane, name, id).surface.unwrap().panel.unwrap();
+        assert!(frame.list_snapshots["files"].retain_rows);
+        assert_eq!(frame.list_snapshots["files"].revision, revision);
+        assert!(frame.panes.iter().any(|pane| pane.id == "files"
+            && matches!(&pane.content, Content::List { rows, .. } if rows.is_empty())));
+        cache.resolve(&mut frame).unwrap();
+        let rows = frame.panes.iter().find_map(|pane| match &pane.content {
+            Content::List { rows, .. } if pane.id == "files" => Some(rows), _ => None,
+        }).unwrap();
+        if state.collapsed.contains("history-dir:src") {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].expanded, Some(false));
+        } else { assert_eq!(*rows, full_rows); }
+        if name == "escape" {
+            assert!(frame.panes.iter().any(|pane| pane.id == "files" && matches!(&pane.content,
+                Content::List { selected, .. } if selected.as_deref() == Some("src/a.rs"))));
+        }
+    }
+    state.collapsed.insert("history-dir:src".into());
+    let mut detail = state.detail.clone().unwrap();
+    detail.files = vec![ChangedFile { path: "fresh/deleted.rs".into(), status: "D".into() }];
+    state.receive_detail(detail);
+    let mut replaced = action(&mut state, "files", "select", "fresh/deleted.rs").surface.unwrap().panel.unwrap();
+    assert!(replaced.list_snapshots["files"].revision > revision);
+    assert!(!replaced.list_snapshots["files"].retain_rows);
+    assert!(replaced.list_snapshots["files"].collapsed.is_empty());
+    cache.resolve(&mut replaced).unwrap();
+    assert!(replaced.panes.iter().any(|pane| pane.id == "files" && matches!(&pane.content,
+        Content::List { rows, selected, .. } if selected.as_deref() == Some("fresh/deleted.rs")
+            && rows.iter().any(|row| row.id == "fresh/deleted.rs" && row.file.as_ref().unwrap().decoration == "D"))));
 }
 
 #[test]
@@ -193,7 +264,7 @@ fn concurrent_refresh_updates_snapshot_without_replacing_the_new_file_target() {
 }
 
 #[test]
-fn working_file_cursor_keeps_its_existing_explicit_preview_contract() {
+fn unknown_working_file_cursor_does_not_request_a_diff() {
     let mut state = State { opened: true, page: Page::Work, focus: "work-files".into(), ..State::default() };
     assert!(action(&mut state, "work-files", "select", "unstaged:file.rs").services.is_empty());
     assert_eq!(state.focus, "work-files");

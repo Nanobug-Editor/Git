@@ -35,10 +35,13 @@ pub(super) struct Tree {
 }
 
 impl Trees {
-    /// Restore complete immutable baselines before the first cheap visibility toggle.
-    pub fn restore(&mut self, collapsed: &BTreeSet<String>) {
+    /// Restore baselines and derive current markers from cached repository facts, not old UI flags.
+    pub fn restore(&mut self, collapsed: &BTreeSet<String>, references: &[Reference]) {
         self.ready = true;
-        for tree in [&mut self.tags, &mut self.local, &mut self.remote] {
+        for (kind, tree) in [(ReferenceKind::Tag, &mut self.tags),
+            (ReferenceKind::Local, &mut self.local), (ReferenceKind::Remote, &mut self.remote)] {
+            let current = current_reference(references, kind);
+            for row in &mut tree.all { row.current = current == Some(row.id.as_str()); }
             tree.published = None;
             tree.revision = tree.revision.max(1);
             tree.project(collapsed);
@@ -112,16 +115,28 @@ impl Tree {
     }
 }
 
+/// Resolve the current local branch or its exact remote upstream, including renamed tracking refs.
+fn current_reference(references: &[Reference], kind: ReferenceKind) -> Option<&str> {
+    let local = references.iter()
+        .find(|reference| reference.kind == ReferenceKind::Local && reference.current)?;
+    match kind {
+        ReferenceKind::Local => Some(local.name.as_str()),
+        ReferenceKind::Remote => local.upstream.as_deref(),
+        ReferenceKind::Tag => None,
+    }
+}
+
 /// Build the complete sorted `kind` tree; host tree controls receive only true reference leaves.
 fn rows(references: &[Reference], section: &str, kind: ReferenceKind) -> Vec<Row> {
     let mut tree = BTreeMap::<String, Row>::new();
+    let current = current_reference(references, kind);
     for reference in references.iter().filter(|reference| reference.kind == kind) {
         let parts: Vec<_> = if kind == ReferenceKind::Tag { vec![reference.display.as_str()] } else { reference.display.split('/').collect() };
         for depth in 0..parts.len().saturating_sub(1) {
             let path = parts[..=depth].join("/");
             tree.entry(format!("{path}/")).or_insert_with(|| Row { id: format!("dir:{section}:{path}"), text: parts[depth].into(), icon: Some(HostIcon::Folder), depth, expanded: Some(true), ..Default::default() });
         }
-        tree.insert(reference.display.clone(), Row { id: reference.name.clone(), text: parts.last().unwrap_or(&"").to_string(), svg_icon: Some(if kind == ReferenceKind::Tag { "tag" } else { "branch" }.into()), depth: parts.len().saturating_sub(1), current: reference.current, ..Default::default() });
+        tree.insert(reference.display.clone(), Row { id: reference.name.clone(), text: parts.last().unwrap_or(&"").to_string(), svg_icon: Some(if kind == ReferenceKind::Tag { "tag" } else { "branch" }.into()), depth: parts.len().saturating_sub(1), current: current == Some(reference.name.as_str()), ..Default::default() });
     }
     tree.into_values().collect()
 }

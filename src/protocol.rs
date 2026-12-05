@@ -14,6 +14,10 @@ pub use cache::snapshot_fingerprint;
 pub const MAX_DIFF_REPLY_BYTES: usize = 8 * 1024 * 1024;
 /// Other requests and refreshed repository summaries retain their original bounded budget.
 pub const MAX_CONTROL_BYTES: usize = 256 * 1024;
+/// Branch switches exchange a bounded first page and a bounded set of reusable commit identities.
+pub const HISTORY_PAGE_SIZE: usize = 100;
+/// Maximum immutable summary IDs advertised by a single branch-switch request.
+pub const MAX_HISTORY_KNOWN: usize = 512;
 
 /// The selected local executable and one project-scoped operation.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -43,6 +47,11 @@ pub enum Operation {
     Probe,
     /// Read references and current repository state without changing checkout.
     Snapshot,
+    /// Read working files and their initial preview within one authorized host command.
+    WorkPreview {
+        source: Option<DiffSource>,
+        path: Option<String>,
+    },
     /// Compare a restored cache with the repository, returning data only when it changed.
     Check {
         snapshot_fingerprint: String,
@@ -65,6 +74,11 @@ pub enum Operation {
         reference: String,
         skip: usize,
         limit: usize,
+    },
+    /// Read current ordering/decorations, fetching summary fields only for unknown commits.
+    HistoryDelta {
+        reference: String,
+        known: Vec<String>,
     },
     /// Read an expanded page-edge commit and its next history page in one host-authorized call.
     HistoryDetail {
@@ -233,8 +247,22 @@ pub enum Reply {
         diff: Option<FileDiff>,
         diff_error: Option<String>,
     },
+    /// Mutable file metadata and its optional preview travel together, including after staging.
+    WorkPreview {
+        snapshot: Snapshot,
+        diff: Option<FileDiff>,
+        diff_error: Option<String>,
+        /// Empty for reads; preserves an already successful staging operation on preview failure.
+        message: String,
+    },
     /// A bounded page of commit summaries.
     History {
+        commits: Vec<Commit>,
+        more: bool,
+    },
+    /// Authoritative first-page order plus only the summaries missing from the caller's cache.
+    HistoryDelta {
+        entries: Vec<HistoryEntry>,
         commits: Vec<Commit>,
         more: bool,
     },
@@ -297,6 +325,17 @@ pub enum Reply {
     },
 }
 
+/// Decorations and visible parents are refreshed even when the immutable summary is cached.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HistoryEntry {
+    /// Full Git object identity; it also keys the reusable summary.
+    pub oid: String,
+    /// Fresh branch/tag decorations, which can change without changing the object identity.
+    pub references: String,
+    /// Visible parent identities in Git's original order, including shallow boundaries.
+    pub parents: Vec<String>,
+}
+
 /// A user-visible command failure, including an optional exit status.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Failure {
@@ -316,7 +355,7 @@ impl Response {
     pub fn encode_bounded(self) -> Result<Vec<u8>, serde_json::Error> {
         let bytes = serde_json::to_vec(&self)?;
         let limit = match &self.result {
-            Ok(Reply::Diff { .. } | Reply::Refreshed { .. } | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. }) => MAX_DIFF_REPLY_BYTES,
+            Ok(Reply::Diff { .. } | Reply::Refreshed { .. } | Reply::WorkPreview { .. } | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. }) => MAX_DIFF_REPLY_BYTES,
             _ => MAX_CONTROL_BYTES,
         };
         if bytes.len() <= limit {
@@ -325,6 +364,16 @@ impl Response {
         let refresh_error =
             "完整界面数据超过传输上限，请缩小查询范围后刷新；未使用截断内容".to_owned();
         let result = match self.result {
+            Ok(Reply::WorkPreview { snapshot, message, .. }) => {
+                let fallback = Response { result: Ok(Reply::WorkPreview {
+                    snapshot, message: message.clone(), diff: None, diff_error: Some(refresh_error.clone()),
+                }) };
+                let bytes = serde_json::to_vec(&fallback)?;
+                if bytes.len() <= MAX_DIFF_REPLY_BYTES { return Ok(bytes); }
+                if !message.is_empty() { Ok(Reply::Completed {
+                    message, commit: None, refresh_error, recovery_required: false, push_error: None,
+                }) } else { Err(Failure { message: refresh_error, code: None, stderr: String::new(), dependencies: Vec::new() }) }
+            }
             Ok(Reply::Browse { snapshot, reference, .. }) => {
                 let fallback = Response { result: Ok(Reply::Browse {
                     snapshot, reference, commits: None, more: false,

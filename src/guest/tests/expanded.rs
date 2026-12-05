@@ -1,7 +1,7 @@
 //! Expanded history keeps real adjacent rows around details and preserves the paged list baseline.
 
 use super::*;
-use nanobug_plugin_sdk::panel::{Layout, ListSnapshotCache, Panel, Row};
+use nanobug_plugin_sdk::panel::{Layout, ListSnapshotCache, Panel};
 
 /// Build a history fixture with explicit ancestry, independent of its displayed next row.
 fn commit(id: &str, parents: &[&str]) -> Commit {
@@ -47,7 +47,7 @@ fn resolve(output: Output, cache: &mut ListSnapshotCache) -> Panel {
 }
 
 /// Read a complete published list pane for semantic row equality assertions.
-fn rows<'a>(panel: &'a Panel, pane: &str) -> &'a [Row] {
+fn rows<'a>(panel: &'a Panel, pane: &str) -> &'a nanobug_plugin_sdk::panel::Rows {
     let Content::List { rows, .. } = &panel.panes.iter().find(|item| item.id == pane).unwrap().content
         else { panic!("list pane") };
     rows
@@ -66,10 +66,10 @@ fn expanded_footer_keeps_up_to_three_next_history_rows_and_root_has_no_footer() 
     assert!(history.bindings.iter().any(|binding| binding.key == "DoubleClick" && binding.action == "open-commit"));
     assert!(!history.bindings.iter().any(|binding| binding.key == "Click"));
     let merge = resolve(action(&mut state, "open-commit", "history", "merge"), &mut cache);
-    assert_eq!(rows(&merge, "history-next"), &rows(&initial, "history")[1..4]);
+    assert!(rows(&merge, "history-next").iter().eq(rows(&initial, "history").slice(1..4)));
     let panel = resolve(action(&mut state, "open-commit", "history", "left"), &mut cache);
-    assert_eq!(rows(&panel, "history-summary"), &rows(&initial, "history")[1..2]);
-    assert_eq!(rows(&panel, "history-next"), &rows(&initial, "history")[2..4]);
+    assert!(rows(&panel, "history-summary").iter().eq(rows(&initial, "history").slice(1..2)));
+    assert!(rows(&panel, "history-next").iter().eq(rows(&initial, "history").slice(2..4)));
     assert_eq!(state.history[1].parents, ["root"]);
     let footer = panel.panes.iter().find(|pane| pane.id == "history-next").unwrap();
     assert!(matches!(&footer.content, Content::List { header, on_activate: Some(action), .. }
@@ -219,7 +219,8 @@ fn page_edge_reply_cannot_replace_a_new_reference() {
         detail: CommitDetail { commit: commit("edge", &["root"]), parent: 0, files: vec![] },
     });
     assert!(late.services.is_empty());
-    assert!(state.history.is_empty());
+    assert_eq!(state.history.len(), 1);
+    assert_eq!(state.history[0].oid, "edge");
     assert!(state.detail.is_none());
     assert_eq!(state.history_ref, "refs/heads/other");
 }

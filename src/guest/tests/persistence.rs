@@ -45,6 +45,13 @@ fn cold_restore_prepares_closed_full_baselines_and_open_reuses_them() {
     assert!(loaded.services.is_empty(), "restore itself never queries Git");
     let panel = loaded.surface.unwrap().panel.unwrap();
     panel.validate().unwrap();
+    assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
+        Content::Text { document } if matches!(document.normal_mode, nanobug_plugin_sdk::panel::NormalMode::Navigation))));
+    let draft = panel.panes.iter().find(|pane| pane.id == "commit").unwrap();
+    for (key, section) in [("1", "tags"), ("2", "local"), ("3", "remote"), ("4", "commit")] {
+        assert!(draft.bindings.iter().any(|binding| binding.key == key && binding.action == "section"
+            && binding.argument["section"] == section));
+    }
     assert!(panel.closed);
     assert!(!panel.list_snapshots["local"].retain_rows);
     assert!(!panel.list_snapshots["history"].retain_rows);
@@ -204,12 +211,21 @@ fn immutable_diff_restores_complete_once_then_retains_documents_on_open() {
     let (_, saved) = previewed();
     let (mut restored, output) = restored(saved);
     let panel = output.surface.unwrap().panel.unwrap();
+    assert!(!panel.list_snapshots["files"].retain_rows);
+    assert!(restored.files_directories.contains("history-dir:src"));
+    let mut cache = panel::ListSnapshotCache::default();
+    // The host keeps checkpoint-enabled baselines even when cold Open publishes a closed panel.
+    let mut baseline = panel.clone();
+    baseline.closed = false;
+    cache.resolve(&mut baseline).unwrap();
     let Content::Text { document } = &panel.panes.iter().find(|pane| pane.id == "new").unwrap().content else { panic!("document") };
     assert!(!document.retain_content);
     assert_eq!(document.text, "let value = 42;\n");
     let identity = document.id.clone();
     assert_eq!(restored.focus, "new");
     let panel = command(&mut restored).surface.unwrap().panel.unwrap();
+    assert!(panel.list_snapshots["files"].retain_rows);
+    cache.resolve(&mut panel.clone()).unwrap();
     let Content::Text { document } = &panel.panes.iter().find(|pane| pane.id == "new").unwrap().content else { panic!("document") };
     assert!(document.retain_content);
     assert_eq!(document.id, identity);
@@ -307,7 +323,7 @@ fn unfinished_navigation_never_labels_old_data_as_the_new_commit_or_branch() {
     state.start_history("refs/heads/new-branch".into());
     saved.extend(state.checkpoint_patch());
     let (restored, output) = self::restored(saved);
-    assert!(restored.history.is_empty() && restored.history_tip.is_none());
+    assert!(!restored.history.is_empty() && restored.history_switch.is_some());
     assert_eq!(restored.history_ref, "refs/heads/new-branch");
     output.surface.unwrap().panel.unwrap().validate().unwrap();
 }

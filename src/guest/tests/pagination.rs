@@ -30,6 +30,34 @@ fn state() -> State {
     state
 }
 
+/// Reentering the same tip must not clone or republish thousands of already loaded rows.
+#[test]
+fn incremental_same_tip_preserves_all_pages_graph_and_wire_baseline() {
+    let mut state = state();
+    state.receive_history(&json!({"skip":0}), commits(0, 10_000), true);
+    select(&mut state, 7_000);
+    let revision = state.history_revision;
+    let records = state.history.as_ptr();
+    let graph = state.history_graph.as_ptr();
+    let entered = state.handle(input(PluginEvent::Ui { action: "enter-reference".into(),
+        argument: json!({"pane":"remote","id":"refs/remotes/origin/main"}) }, ""));
+    assert!(serde_json::to_vec(&entered).unwrap().len() < 64 * 1024, "navigation stays bounded");
+    let entries = state.history.iter().take(100).map(|commit| HistoryEntry { oid: commit.oid.clone(),
+        references: commit.references.clone(), parents: commit.parents.clone() }).collect();
+    let output = state.handle(input(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+        token: entered.services[0].token, value: Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result: Ok(Reply::HistoryDelta {
+                entries, commits: vec![], more: true }) }).unwrap()})),
+    } }, ""));
+    assert_eq!(state.history.len(), 10_000);
+    assert_eq!(state.history.as_ptr(), records);
+    assert_eq!(state.history_graph.as_ptr(), graph);
+    assert_eq!(state.history_revision, revision);
+    assert_eq!(state.selected["history"], format!("{:040x}", 7_000));
+    assert!(output.surface.unwrap().panel.unwrap().list_snapshots["history"].retain_rows);
+    assert_eq!(state.next_history_operation().unwrap()["skip"], 10_000);
+}
+
 /// Exercise normal host row movement rather than the explicit load-more shortcut.
 fn select(state: &mut State, index: usize) -> Output {
     state.handle(input(
@@ -109,8 +137,8 @@ fn stale_page_response_cannot_append_to_a_new_reference() {
     assert_eq!(operation(&switched)["reference"], "refs/heads/other");
     complete(&mut state, old.services[0].token, 100, false);
     assert!(
-        state.history.is_empty(),
-        "the old branch page is not part of the new history"
+        state.history.len() == 100,
+        "the old accepted page remains visible, but its late suffix is rejected"
     );
     assert_eq!(state.history_ref, "refs/heads/other");
 }
@@ -279,7 +307,7 @@ fn replacing_history_removes_old_cache_chunks_without_blocking_browsing() {
     assert_eq!(patch["git.data"]["history_chunks"], 0);
 }
 
-/// Reference changes move old allocations once, including a large expanded comparison.
+/// Reference changes retain history and defer only the large expanded comparison's destruction.
 #[test]
 fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() {
     let mut state = state();
@@ -306,22 +334,21 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
             argument: json!({"pane":pane,"focus":pane,"selected":reference,"id":reference}) }, ""));
         tokens.push(output.services[0].token);
         let retired = state.retired_history.as_ref().expect("one detached generation");
-        assert_eq!(retired._commits.as_ptr(), commits_ptr);
-        assert_eq!(retired._commits.len(), 10_000);
-        assert_eq!(retired._indices.len(), 10_000);
-        assert_eq!(retired._graph.as_ptr(), graph_ptr);
+        assert_eq!(state.history.as_ptr(), commits_ptr);
+        assert_eq!(state.history.len(), 10_000);
+        assert_eq!(state.history_indices.len(), 10_000);
+        assert_eq!(state.history_graph.as_ptr(), graph_ptr);
         assert_eq!(retired._detail.as_ref().unwrap().files[0].path, "large.rs");
         assert_eq!(retired._diff.as_ref().unwrap().new.text.as_ptr(), text_ptr);
         assert_eq!(retired._diff.as_ref().unwrap().rows.len(), 50_000);
-        assert!(state.history.is_empty() && state.history_indices.is_empty() && state.history_graph.is_empty());
         assert!(state.detail.is_none() && state.diff.is_none());
         let panel = output.surface.unwrap().panel.unwrap();
-        assert!(panel.panes.iter().any(|pane| pane.id == "history" && matches!(&pane.content, Content::List { rows, .. } if rows.is_empty())));
+        assert!(panel.panes.iter().any(|pane| pane.id == "history"));
     }
     // Even a superseded reply releases old allocations, but never installs stale history.
     complete(&mut state, tokens[0], 20_000, false);
     assert!(state.retired_history.is_none());
-    assert!(state.history.is_empty());
+    assert_eq!(state.history.len(), 10_000);
     complete(&mut state, *tokens.last().unwrap(), 30_000, false);
     assert_eq!(state.history_ref, "refs/remote/target-7");
     assert_eq!(state.history.len(), 100);
@@ -333,6 +360,7 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
 #[test]
 fn failed_reply_after_close_releases_retired_history_without_reopening() {
     let mut state = state();
+    state.detail = Some(CommitDetail { commit: state.history[0].clone(), parent: 0, files: vec![] });
     let entered = state.handle(input(PluginEvent::Ui { action: "enter-reference".into(),
         argument: json!({"pane":"tags","id":"refs/tags/v2"}) }, ""));
     assert!(state.retired_history.is_some());
@@ -343,26 +371,28 @@ fn failed_reply_after_close_releases_retired_history_without_reopening() {
         token: entered.services[0].token, value: Err("history unavailable".into()),
     } }, ""));
     assert!(state.retired_history.is_none());
-    assert!(state.history.is_empty());
+    assert_eq!(state.history.len(), 100);
+    assert_eq!(state.history_ref, "refs/heads/main");
     assert!(!state.opened);
     assert!(failed.surface.unwrap().panel.unwrap().closed);
 }
 
-/// Deferred destruction is transient ownership, never a second durable history or stale ref.
+/// Interrupted transitions restore accepted data with its true reference while retrying the target.
 #[test]
 fn unfinished_reference_switch_checkpoint_excludes_retired_history() {
     let mut state = state();
     state.snapshot = Some(snapshot());
     let mut saved = persist(&mut state);
     state.start_history("refs/tags/v2".into());
-    assert!(state.retired_history.is_some());
+    assert_eq!(state.history.len(), 100);
     let navigation = state.checkpoint_patch();
     assert_eq!(navigation.keys().map(String::as_str).collect::<Vec<_>>(), ["git.navigation"]);
     saved.extend(navigation);
     let mut restored = State { persistent_ui: true, ..State::default() };
     assert!(restored.restore_checkpoint(saved).is_some());
     assert_eq!(restored.history_ref, "refs/tags/v2");
-    assert!(restored.history.is_empty());
+    assert_eq!(restored.history.len(), 100);
+    assert_eq!(restored.history_switch.as_deref(), Some("refs/heads/main"));
     assert!(restored.retired_history.is_none());
 }
 

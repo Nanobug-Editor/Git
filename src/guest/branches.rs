@@ -100,7 +100,7 @@ impl State {
     /// A name/destination form uses the same native Vim editor and character buttons.
     pub(super) fn prompt_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let prompt = self.prompt.as_ref().unwrap();
-        panes.push(Pane { id: "prompt".into(), title: prompt.title.clone(), on_focus: None, bindings: vec![KeyBinding { key: "Enter".into(), action: "prompt-confirm".into(), argument: Value::Null }], content: Content::Text { document: TextDocument { id: format!("prompt:{}", prompt.id), text: prompt.text.clone(), on_change: Some("prompt-change".into()), ..Default::default() } } });
+        panes.push(Pane { id: "prompt".into(), title: prompt.title.clone(), on_focus: None, bindings: vec![KeyBinding { key: "Enter".into(), action: "prompt-confirm".into(), argument: Value::Null }], content: Content::Text { document: TextDocument { id: format!("prompt:{}", prompt.id), text: prompt.text.clone(), on_change: Some("prompt-change".into()), ..Default::default() }.into() } });
         panes.push(Pane { id: "prompt-buttons".into(), title: String::new(), on_focus: None, bindings: vec![], content: Content::Buttons { items: vec![MenuItem { label: "确定(&Y)".into(), action: "prompt-confirm".into(), argument: Value::Null, disabled: prompt.text.trim().is_empty() }, MenuItem { label: "取消(&N)".into(), action: "prompt-cancel".into(), argument: Value::Null, disabled: false }] } });
         split(Axis::Vertical, vec![(Size::Flex(1), leaf("prompt")), (Size::Fixed(3), leaf("prompt-buttons"))])
     }

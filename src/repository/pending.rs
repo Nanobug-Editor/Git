@@ -1,7 +1,7 @@
 //! Worktree/index classification and explicit staging operations.
 
 use super::{Git, diff, failure, history, updated};
-use crate::protocol::{DiffSource, Failure, PendingFile, Reply};
+use crate::protocol::{DiffSource, Failure, PendingFile, Reply, Snapshot};
 use std::collections::BTreeSet;
 
 /// Read both change layers and keep untracked files in the unstaged layer.
@@ -86,7 +86,7 @@ pub(super) fn stage(git: &Git, path: &str, version: &str, stage: bool) -> Result
             None,
         )?;
     }
-    updated(
+    let reply = updated(
         git,
         if stage {
             "已暂存"
@@ -94,7 +94,23 @@ pub(super) fn stage(git: &Git, path: &str, version: &str, stage: bool) -> Result
             "已取消暂存"
         },
         None,
-    )
+    )?;
+    Ok(match reply {
+        Reply::Updated { snapshot, message, .. } => preview(git, snapshot, None, None, message),
+        other => other,
+    })
+}
+
+/// Match the file tree's unstaged-first lexical order; a preview failure never drops its snapshot.
+pub(super) fn preview(git: &Git, snapshot: Snapshot, source: Option<&DiffSource>, path: Option<&str>, message: String) -> Reply {
+    let file = snapshot.files.iter().find(|file| Some(&file.source) == source && Some(file.path.as_str()) == path)
+        .or_else(|| snapshot.files.iter().min_by_key(|file| (file.source == DiffSource::Staged, &file.path)));
+    let (diff, diff_error) = match file.map(|file| diff::read(git, file.source.clone(), &file.path)) {
+        Some(Ok(diff)) => (Some(diff), None),
+        Some(Err(error)) => (None, Some(error.message)),
+        None => (None, None),
+    };
+    Reply::WorkPreview { snapshot, diff, diff_error, message }
 }
 
 #[cfg(test)]

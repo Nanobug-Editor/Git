@@ -20,6 +20,8 @@ struct Fields {
     diff_error: Option<String>,
     /// History summaries for this page.
     commits: Option<Vec<Commit>>,
+    /// Authoritative first-page ordering accompanying a sparse history update.
+    entries: Option<Vec<HistoryEntry>>,
     /// Whether another history page exists.
     more: Option<bool>,
     /// Optional neighboring-page failure accompanying a valid selected commit detail.
@@ -100,7 +102,18 @@ impl<'de> Deserialize<'de> for Reply {
                 diff: fields.diff,
                 diff_error: fields.diff_error,
             },
+            "work_preview" => Self::WorkPreview {
+                snapshot: required(fields.snapshot, "snapshot")?,
+                diff: fields.diff,
+                diff_error: fields.diff_error,
+                message: required(fields.message, "message")?,
+            },
             "history" => Self::History {
+                commits: required(fields.commits, "commits")?,
+                more: required(fields.more, "more")?,
+            },
+            "history_delta" => Self::HistoryDelta {
+                entries: required(fields.entries, "entries")?,
                 commits: required(fields.commits, "commits")?,
                 more: required(fields.more, "more")?,
             },

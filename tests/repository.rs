@@ -441,7 +441,7 @@ fn staging_is_explicit_and_rejects_stale_file_versions() {
     };
     assert_eq!(snapshot.files[0].source, DiffSource::Unstaged);
     let version = snapshot.files[0].version.clone();
-    let Reply::Updated { snapshot, .. } = request(
+    let Reply::WorkPreview { snapshot, .. } = request(
         folder.path(),
         Operation::Stage {
             path: "a.txt".into(),

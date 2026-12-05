@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for (name, source) in [
         ("nanobug-plugin.toml", root.join("nanobug-plugin.toml")),
         ("keymaps.toml", root.join("keymaps.toml")),
+        ("comparison-keymap.toml", root.join("comparison-keymap.toml")),
         ("detect.js", root.join("detect.js")),
         ("assets/icons/tag.svg", root.join("assets/icons/tag.svg")),
         ("assets/icons/git-branch.svg", root.join("assets/icons/git-branch.svg")),

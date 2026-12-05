@@ -2,12 +2,14 @@
 
 mod view;
 mod graph;
+mod history_switch;
 mod refs;
 mod work;
 mod branches;
 mod merge;
 mod localization;
 mod persistence;
+mod publication;
 #[cfg(test)]
 mod tests;
 
@@ -33,8 +35,8 @@ struct Pending {
     epoch: u64,
     operation: Value,
     editor_revision: Option<u64>,
-    /// Working-file activation retains its existing deferred comparison-focus behavior.
-    focus_diff: bool,
+    /// Mutable previews are bound to a path, staging side and snapshot version.
+    work_file: Option<work::Preview>,
     /// Immutable historical file previews share the navigation epoch but match their own target.
     history_file: Option<HistoryFile>,
 }
@@ -71,19 +73,17 @@ impl HistoryFile {
 /// A short native text form for branch names and explicit push destinations.
 struct Prompt { title: String, text: String, operation: Value, field: String, id: u64 }
 
-/// One detached browsing generation waits for the next data callback's destruction budget.
-/// Moving ownership is constant time; no old rows are published, cloned or checkpointed.
+/// Detached detail documents wait for the next data callback's destruction budget.
+/// The accepted history itself remains visible and reusable during branch reads.
 struct RetiredHistory {
-    _commits: Vec<Commit>,
-    _indices: BTreeMap<String, usize>,
-    _graph: Vec<panel::GraphRow>,
-    _builder: Option<graph::Builder>,
     _detail: Option<CommitDetail>,
     _diff: Option<FileDiff>,
 }
 
 /// Drafts remain host-owned; an explicit checkpoint persists safe browsing data and navigation.
 struct State {
+    /// Negotiated single publication backend, separate from durable business and navigation state.
+    publication: Option<(u64, nanobug_plugin_sdk::panel::PanelPublisher)>,
     /// Host-acknowledged durable UI support; legacy hosts retain the previous close behavior.
     persistent_ui: bool,
     /// Small last-published navigation avoids writing unchanged checkpoints on layout events.
@@ -112,11 +112,17 @@ struct State {
     snapshot: Option<Snapshot>,
     /// Reference rows are derived once per snapshot and reused during ordinary UI actions.
     references: refs::Trees,
+    /// Full working-tree rows are shared with the host across ordinary navigation.
+    work_tree: work::Tree,
     selected: BTreeMap<String, String>,
     collapsed: BTreeSet<String>,
     history: Vec<Commit>,
-    /// At most one old generation; repeated UI switches have empty active data until a reply.
+    /// At most one detached detail pair; branch switching never destroys it on a key event.
     retired_history: Option<RetiredHistory>,
+    /// Previous accepted reference while `history_ref` requests another; prevents stale paging.
+    history_switch: Option<String>,
+    /// Bounded immutable summaries shared by recently visited references.
+    history_cache: history_switch::Cache,
     /// Immutable commit positions are maintained with data, never rebuilt during scrolling.
     history_indices: BTreeMap<String, usize>,
     /// Derived once per history response; ordinary navigation reuses the same graph lanes.
@@ -143,9 +149,17 @@ struct State {
     /// Immutable first-page tip prevents moving branch names from shifting subsequent pages.
     history_tip: Option<String>,
     detail: Option<CommitDetail>,
+    /// Immutable changed-file rows are republished only when a detail response replaces them.
+    files_revision: u64,
+    /// The host keeps this full tree while cursor/focus/folding events send only its identity.
+    published_files_revision: Option<u64>,
+    /// Valid directory IDs for the current detail; stale folds from other commits stay off the wire.
+    files_directories: BTreeSet<String>,
     diff: Option<FileDiff>,
     /// Latest actual historical file selection; directory movement retains this preview target.
     history_file: Option<HistoryFile>,
+    /// Latest working-file cursor; rapid movement coalesces behind one outstanding preview.
+    work_file: Option<work::Preview>,
     message: String,
     /// Passive feedback is revisioned independently from content and ordinary focus updates.
     notice: Option<nanobug_plugin_sdk::panel::Notice>,
@@ -181,17 +195,21 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            publication: None,
             persistent_ui: false, persisted_navigation: None, persisted_diff: None, persisted_repository: None, persist_data: false, cached_mutable: false,
             snapshot_fingerprint: String::new(),
             opened: false, revision: 0, focus_revision: 0, focus: "local".into(),
             section: "local".into(), reference_section: "local".into(), commit_expanded: false,
             page: Page::References, snapshot: None, references: refs::Trees::default(),
-            selected: BTreeMap::new(), collapsed: BTreeSet::new(), history: vec![], retired_history: None, history_indices: BTreeMap::new(),
+            selected: BTreeMap::new(), collapsed: BTreeSet::new(), history: vec![], retired_history: None,
+            history_switch: None, history_cache: history_switch::Cache::default(), history_indices: BTreeMap::new(),
             history_graph: vec![], history_builder: Some(graph::Builder::default()), history_append: None,
             history_checkpoint_len: 0, history_checkpoint_chunks: 0, history_checkpoint_sizes: vec![], history_cache_full: false,
             history_graph_overflow: false,
             history_revision: 0, published_history_revision: None, history_publish_ready: true,
-            history_more: false, history_ref: String::new(), history_tip: None, detail: None, diff: None, history_file: None,
+            history_more: false, history_ref: String::new(), history_tip: None, detail: None,
+            files_revision: 1, published_files_revision: None, files_directories: BTreeSet::new(), diff: None, history_file: None, work_file: None,
+            work_tree: work::Tree::default(),
             message: String::new(), notice: None, notice_revision: 0, published_documents: BTreeMap::new(), draft: String::new(),
             menu: None, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), disk_refresh: false,
             selections: BTreeMap::new(), draft_edit: None,
@@ -207,7 +225,7 @@ impl State {
     /// Interpret one authorized input and publish a complete bounded native panel.
     fn handle(&mut self, mut input: Input) -> Output {
         // Even failed, unknown or stale results have the data budget. Release old allocations
-        // before decoding new helper data so switching cannot retain two complete histories.
+        // before decoding new helper data; accepted history remains available for reconciliation.
         if matches!(input.event, PluginEvent::ServiceResult { .. }) {
             self.retired_history = None;
         }
@@ -215,6 +233,12 @@ impl State {
         let restored_panel = if matches!(input.event, PluginEvent::Open) {
             input.ui_state.take().and_then(|saved| self.restore_checkpoint(saved.values))
         } else { None };
+        self.configure_publication(input.ui.as_ref());
+        if let PluginEvent::UiPublication { notice } = &input.event {
+            return self.receive_publication(notice);
+        }
+        let state_only = self.publication.is_some() && self.page == Page::Work && self.menu.is_none()
+            && matches!(&input.event, PluginEvent::Ui { action, .. } if matches!(action.as_str(), "check-file" | "check-directory"));
         self.message.clear();
         self.draft = input.draft.clone();
         let mut operation = None;
@@ -223,7 +247,11 @@ impl State {
             PluginEvent::Command { .. } => {
                 self.open_file = None;
                 self.opened = !self.opened;
-                if self.opened && (!self.persistent_ui || self.snapshot.is_none()) {
+                if self.opened && self.page == Page::Work {
+                    operation = Some(self.work_preview_operation());
+                } else if self.opened && self.history_switch.is_some() {
+                    operation = Some(self.history_switch_operation());
+                } else if self.opened && (!self.persistent_ui || self.snapshot.is_none()) {
                     operation = Some(self.refresh_operation());
                 } else if self.opened {
                     operation = Some(json!({"kind":"check","snapshot_fingerprint":self.snapshot_fingerprint,
@@ -235,11 +263,17 @@ impl State {
             PluginEvent::ServiceResult { result } => {
                 if let Some(pending) = self.pending.remove(&result.token) {
                     let current_preview = pending.history_file.as_ref().is_none_or(|file|
-                        self.opened && self.page == Page::Detail && self.history_file.as_ref() == Some(file));
+                        self.opened && self.page == Page::Detail && self.history_file.as_ref() == Some(file))
+                        && pending.work_file.as_ref().is_none_or(|file|
+                            self.opened && self.page == Page::Work && self.work_file.as_ref() == Some(file));
                     if (pending.epoch == self.epoch && current_preview) || work::is_write(&pending.operation) {
                         self.history_publish_ready = true;
-                        operation = self.receive(&pending.operation, &result.value, pending.editor_revision, pending.focus_diff);
+                        operation = self.receive(&pending.operation, &result.value, pending.editor_revision);
+                        if pending.operation.get("kind").and_then(Value::as_str) == Some("history_delta") {
+                            self.cancel_history_switch();
+                        }
                     }
+                    // Passive replies only publish data. Further reads belong to user navigation.
                 }
             }
             PluginEvent::SettingsChanged => {
@@ -259,7 +293,7 @@ impl State {
             self.publish_message();
             self.message.clear();
         }
-        let services = operation.into_iter().filter_map(|operation| {
+        let services: Vec<ServiceRequest> = operation.into_iter().filter_map(|operation| {
             if self.cached_mutable && work::is_write(&operation) {
                 self.message = "已恢复上次浏览状态；请先按 r 刷新仓库，再执行写操作。".into();
                 return None;
@@ -275,18 +309,24 @@ impl State {
             let path = input.settings.get("git-path").and_then(Value::as_str).unwrap_or("");
             if path.is_empty() {
                 self.message = "请先在设置 → Git 中选择 Git 程序，或点击自动识别。".into();
+                if operation.get("kind").and_then(Value::as_str) == Some("history_delta") { self.cancel_history_switch(); }
                 return None;
             }
             let history_file = (operation.get("kind").and_then(Value::as_str) == Some("diff"))
                 .then(|| HistoryFile::operation(&operation)).flatten();
+            let work_file = self.work_file.as_ref().filter(|file|
+                operation.get("kind").and_then(Value::as_str) == Some("diff") && file.operation_matches(&operation)).cloned();
             // Cursor previews do not invalidate an unrelated in-flight snapshot or parent read.
-            if history_file.is_none() { self.epoch += 1; }
+            if history_file.is_none() && work_file.is_none() {
+                self.epoch += 1;
+                if operation.get("kind").and_then(Value::as_str) != Some("history_delta") {
+                    self.cancel_history_switch();
+                }
+            }
             let token = self.next_token;
             self.next_token = self.next_token.wrapping_add(1).max(1);
             let editor_revision = matches!(operation.get("kind").and_then(Value::as_str), Some("transform_merge" | "save_merge_file")).then_some(self.merge_native_revision);
-            let focus_diff = matches!(&input.event, PluginEvent::Ui { action, .. }
-                if action == "open-working-file");
-            self.pending.insert(token, Pending { epoch: self.epoch, operation: operation.clone(), editor_revision, focus_diff, history_file });
+            self.pending.insert(token, Pending { epoch: self.epoch, operation: operation.clone(), editor_revision, work_file, history_file });
             // Loading keeps the content geometry stable; completed feedback uses a passive toast.
             self.message.clear();
             Some(ServiceRequest {
@@ -298,6 +338,9 @@ impl State {
             })
         }).collect();
         let ui_state = self.checkpoint_patch();
+        if state_only && self.message.is_empty() && services.is_empty() {
+            return self.publish_row_states(ui_state);
+        }
         self.publish_message();
         if !self.opened { self.notice = None; }
         self.revision += 1;
@@ -307,6 +350,7 @@ impl State {
             if let Some(pane) = restored.panes.iter_mut().find(|pane| pane.id == "commit") {
                 if let panel::Content::Text { document } = &mut pane.content {
                     document.text = self.draft.clone(); document.revision = self.draft_revision;
+                    document.normal_mode = panel::NormalMode::Navigation;
                 }
             }
             restored
@@ -321,9 +365,18 @@ impl State {
         if panel.closed && !self.persistent_ui {
             self.references.close();
             self.published_history_revision = None;
+            self.published_files_revision = None;
+            self.work_tree.published = None;
+            self.work_tree.ready = false;
             self.history_publish_ready = false;
         }
         self.references.acknowledge(&panel.list_snapshots);
+        if panel.list_snapshots.get("work-files").is_some_and(|snapshot| !snapshot.retain_rows) {
+            self.work_tree.published = Some(self.work_tree.revision);
+        }
+        if panel.list_snapshots.get("files").is_some_and(|snapshot| !snapshot.retain_rows) {
+            self.published_files_revision = Some(self.files_revision);
+        }
         if panel.list_snapshots.get("history").is_some_and(|snapshot| !snapshot.retain_rows) {
             self.published_history_revision = Some(self.history_revision);
         }
@@ -335,7 +388,7 @@ impl State {
             }).collect()
         };
         localization::panel(&mut panel, input.viewport.and_then(|viewport| viewport.appearance).map(|appearance| appearance.language).unwrap_or(nanobug_plugin_sdk::canvas::Language::SimplifiedChinese));
-        Output {
+        let mut output = Output {
             file_subscriptions: (input.file_changes_contract.as_deref() == Some(nanobug_plugin_sdk::files::CONTRACT)).then(|| {
                 if self.opened { vec![nanobug_plugin_sdk::files::Watch {
                     path: ".".into(), recursive: true, kinds: vec![], exclude: vec![],
@@ -346,7 +399,9 @@ impl State {
             draft_edit: self.draft_edit.take(),
             ui_state,
             ..Default::default()
-        }
+        };
+        self.publish_output(&mut output);
+        output
     }
 
     /// Request focus only on explicit navigation, never on ordinary data refresh.
@@ -363,7 +418,7 @@ impl State {
 
     /// Read the next immutable-tip page once; an already active request supplies the same rows.
     fn next_history_operation(&self) -> Option<Value> {
-        if !self.history_more || self.pending.values().any(|pending| pending.epoch == self.epoch
+        if self.history_switch.is_some() || !self.history_more || self.pending.values().any(|pending| pending.epoch == self.epoch
             && pending.operation.get("kind").and_then(Value::as_str) == Some("history")
             && pending.operation.get("skip").and_then(Value::as_u64) == Some(self.history.len() as u64)) {
             return None;
@@ -386,6 +441,8 @@ impl State {
 
     /// Refresh the displayed comparison together with file versions after ordinary-file editing.
     fn refresh_operation(&self) -> Value {
+        if self.page == Page::Work { return self.work_preview_operation(); }
+        if self.history_switch.is_some() { return self.history_switch_operation(); }
         self.diff.as_ref().map_or_else(|| if self.page == Page::References {
             json!({"kind":"browse","reference":self.selected.get("local"),"limit":200})
         } else { json!({"kind":"snapshot"}) }, |diff| json!({"kind":"refresh","source":diff.source,"path":diff.path}))
@@ -400,15 +457,19 @@ impl State {
             "section" => {
                 let section = argument.get("section").and_then(Value::as_str).unwrap_or(pane);
                 if ["tags", "local", "remote", "commit"].contains(&section) {
+                    let entering_work = self.page != Page::Work || self.section != "commit" || argument.get("section").is_some();
                     self.section = section.into();
                     self.focus(section);
                     self.menu = None;
                     if section == "commit" {
                         self.commit_expanded = true;
+                        if !entering_work { return None; }
+                        self.retire_history();
                         self.page = Page::Work;
-                        self.detail = None;
-                        self.diff = None;
-                        return Some(json!({"kind":"snapshot"}));
+                        self.history_file = None;
+                        self.choose_work_file(true);
+                        if argument.get("section").is_some() && self.selections.is_empty() { self.focus("work-files"); }
+                        return Some(self.work_preview_operation());
                     }
                     self.reference_section = section.into();
                 }
@@ -422,6 +483,10 @@ impl State {
                 if pane == "files" && self.page == Page::Detail {
                     if self.focus != "files" { self.focus("files"); }
                     return self.preview_history_file(&row);
+                }
+                if pane == "work-files" && self.page == Page::Work {
+                    if self.focus != "work-files" { self.focus("work-files"); }
+                    return self.preview_work_file(&row);
                 }
             }
             "enter-reference" => {
@@ -449,8 +514,8 @@ impl State {
                 }
             }
             "open-commit" if !row.is_empty() => {
-                // Queued input may still name a row from the branch whose history was just cleared.
-                if self.history_position(&row).is_none() { return None; }
+                // Retained rows belong to the last accepted branch until reconciliation completes.
+                if self.history_switch.is_some() || self.history_position(&row).is_none() { return None; }
                 self.selected.insert("history".into(), row.clone());
                 self.detail = None; self.diff = None; self.history_file = None;
                 // The complete empty composition exists immediately; data arrives in the background.
@@ -502,6 +567,8 @@ impl State {
                 if self.prompt.take().is_some() { return None; }
                 let focus = argument.get("focus").and_then(Value::as_str).unwrap_or(&self.focus);
                 match self.page {
+                    Page::Work if ["new", "old"].contains(&focus) => self.focus("work-files"),
+                    Page::Work if focus != "commit" => self.focus("commit"),
                     Page::Detail if ["new", "old"].contains(&focus) => self.focus("files"),
                     Page::Detail => { self.page = Page::History; self.history_file = None; self.focus("history"); }
                     Page::History if focus != self.section => { let section = self.section.clone(); self.focus(&section); }
@@ -525,7 +592,7 @@ impl State {
     }
 
     /// Decode only complete, successful transport replies; never present truncated JSON as data.
-    fn receive(&mut self, operation: &Value, value: &Result<Value, String>, editor_revision: Option<u64>, focus_diff: bool) -> Option<Value> {
+    fn receive(&mut self, operation: &Value, value: &Result<Value, String>, editor_revision: Option<u64>) -> Option<Value> {
         let reply = value.as_ref().map_err(Clone::clone).and_then(|value| {
             if value.get("code").and_then(Value::as_i64) != Some(0) || value.get("truncated").and_then(Value::as_bool) != Some(false) {
                 return Err(format!("Git helper 执行失败或输出超限：{}", value.get("stderr").and_then(Value::as_str).unwrap_or("未收到完整结果")));
@@ -545,6 +612,7 @@ impl State {
                 if let Some(snapshot) = snapshot { self.receive_snapshot(snapshot); }
                 self.snapshot_fingerprint = fingerprint;
                 self.cached_mutable = false;
+                if self.page == Page::Work { self.choose_work_file(false); }
                 if operation.get("reference").and_then(Value::as_str) == Some(self.history_ref.as_str()) {
                     if let Some(commits) = commits { self.receive_history(&json!({"skip":0}), commits, more); }
                     if let Some(error) = history_error { self.message = error; }
@@ -559,13 +627,22 @@ impl State {
             }
             Ok(Reply::Refreshed { snapshot, diff, diff_error }) => {
                 let current = HistoryFile::operation(operation).is_none_or(|file|
-                    self.opened && self.page == Page::Detail && self.history_file.as_ref().is_none_or(|target| target == &file));
+                    self.opened && self.page == Page::Detail && self.history_file.as_ref().is_none_or(|target| target == &file))
+                    && (self.page != Page::Work || self.work_file.as_ref().is_some_and(|file| file.operation_matches(operation)));
                 self.update_snapshot(snapshot);
                 if current { self.diff = diff; }
                 self.message = diff_error.unwrap_or_default();
             }
             Ok(Reply::Snapshot { snapshot }) => {
                 self.receive_snapshot(snapshot);
+            }
+            Ok(Reply::WorkPreview { snapshot, diff, diff_error, message }) => {
+                self.receive_work_preview(snapshot, diff);
+                self.message = message;
+                if let Some(error) = diff_error {
+                    if !self.message.is_empty() { self.message.push('\n'); }
+                    self.message.push_str(&error);
+                }
             }
             Ok(Reply::Browse { snapshot, reference, commits, more, history_error }) => {
                 self.receive_snapshot(snapshot);
@@ -578,6 +655,9 @@ impl State {
             Ok(Reply::Probe { version, .. }) => self.message = version,
             Ok(Reply::History { commits, more }) => {
                 self.receive_history(operation, commits, more);
+            }
+            Ok(Reply::HistoryDelta { entries, commits, more }) => {
+                self.receive_history_delta(entries, commits, more);
             }
             Ok(Reply::HistoryDetail { commits, more, history_error, detail }) => {
                 if let Some(commits) = commits { self.receive_history(operation, commits, more); }
@@ -606,7 +686,6 @@ impl State {
                     return None;
                 }
                 self.diff = Some(diff); self.message.clear();
-                if focus_diff && self.opened && matches!(self.page, Page::Detail | Page::Work) { self.focus("new"); }
             }
             Ok(Reply::Updated { snapshot, message, commit, recovery_required }) => {
                 self.recovery_required |= recovery_required;
@@ -657,29 +736,20 @@ impl State {
 
     /// Start the first page for `reference`, retaining focus unless the caller explicitly moves it.
     fn start_history(&mut self, reference: String) -> Value {
+        if self.history_switch.is_none() { self.history_switch = Some(self.history_ref.clone()); }
         self.history_ref = reference;
         self.retire_history();
-        self.history_tip = None;
-        self.history_builder = Some(graph::Builder::default()); self.history_append = None; self.history_checkpoint_len = 0;
-        self.history_cache_full = false;
-        self.published_history_revision = None;
-        self.history_graph_overflow = false; self.history_more = false;
         self.detail = None; self.diff = None; self.history_file = None;
         self.page = Page::History;
-        json!({"kind":"history","reference":self.history_ref,"skip":0,"limit":200})
+        self.history_switch_operation()
     }
 
-    /// Detach large browsing values without spending an interactive call on their destructors.
-    /// Only data callbacks can populate active history/preview data, and they drain the slot first.
+    /// Detach detail values without spending an interactive call on their destructors.
+    /// Only data callbacks populate previews, and they drain the slot before another switch.
     fn retire_history(&mut self) {
-        if self.history.is_empty() && self.history_indices.is_empty() && self.history_graph.is_empty()
-            && self.detail.is_none() && self.diff.is_none() { return; }
+        if self.detail.is_none() && self.diff.is_none() { return; }
         debug_assert!(self.retired_history.is_none(), "data callbacks must drain the previous generation");
         self.retired_history = Some(RetiredHistory {
-            _commits: std::mem::take(&mut self.history),
-            _indices: std::mem::take(&mut self.history_indices),
-            _graph: std::mem::take(&mut self.history_graph),
-            _builder: self.history_builder.take(),
             _detail: self.detail.take(),
             _diff: self.diff.take(),
         });
@@ -708,6 +778,8 @@ impl State {
     /// Select and reveal the first tree file in `detail`, or retain the file when changing parents.
     /// Its bundled comparison is passive; a late detail never reopens a closed view.
     fn receive_detail(&mut self, detail: CommitDetail) {
+        self.files_revision = self.files_revision.wrapping_add(1).max(1);
+        self.files_directories = view::file_directories(&detail.files);
         if !self.opened || self.page != Page::Detail {
             self.history_file = None;
             self.detail = Some(detail);
@@ -755,7 +827,9 @@ impl State {
     fn receive_history(&mut self, operation: &Value, commits: Vec<Commit>, more: bool) {
         // A bundled Browse result may call start_history and complete the replacement together.
         self.retired_history = None;
-        if operation.get("skip").and_then(Value::as_u64) == Some(0) {
+        for commit in commits.iter().take(HISTORY_PAGE_SIZE) { self.history_cache.remember(commit); }
+        if self.history_switch.is_some() || operation.get("skip").and_then(Value::as_u64) == Some(0) {
+            self.history_switch = None;
             self.history.clear();
             self.history_indices.clear();
             self.history_graph.clear();

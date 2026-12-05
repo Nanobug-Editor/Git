@@ -206,17 +206,15 @@ impl State {
             history_ref: data.history_ref, history_tip: data.history_tip, detail: data.detail,
             diff: data.diff.filter(|diff| matches!(diff.source, DiffSource::History { .. })),
             ..State::default() };
-        restored.references.restore(&restored.collapsed);
+        restored.references.restore(&restored.collapsed, &restored.snapshot.as_ref().unwrap().references);
+        restored.work_tree.rebuild(&restored.snapshot.as_ref().unwrap().files, &restored.selections);
+        restored.files_directories = restored.detail.as_ref().map(|detail| view::file_directories(&detail.files)).unwrap_or_default();
         restored.snapshot_fingerprint = snapshot_fingerprint(restored.snapshot.as_ref().unwrap());
         restored.persisted_repository = has_repository.then(|| restored.snapshot_fingerprint.clone());
         if reference_changed {
-            restored.history.clear();
-            restored.history_graph.clear();
-            restored.history_tip = None;
+            // The last accepted data stays visible while the interrupted branch read is retried.
+            restored.history_switch = Some(restored.history_ref.clone());
             restored.history_ref = nav.history_ref;
-            restored.history_more = false;
-            restored.history_checkpoint_len = 0;
-            restored.history_builder = Some(graph::Builder::default());
         }
         if reference_changed || detail_changed {
             // A pending transition has navigation but no completed data; never mislabel old content.
@@ -266,7 +264,8 @@ impl State {
                 history_count: self.history_checkpoint_len,
                 history_builder: (self.history_checkpoint_len == self.history.len()).then_some(self.history_builder.as_ref()).flatten(),
                 history_graph_overflow: self.history_graph_overflow,
-                history_more: self.history_more || self.history_checkpoint_len < self.history.len(), history_ref: &self.history_ref, history_tip: &self.history_tip,
+                history_more: self.history_more || self.history_checkpoint_len < self.history.len(),
+                history_ref: self.history_switch.as_deref().unwrap_or(&self.history_ref), history_tip: &self.history_tip,
                 detail: &self.detail };
             if let Ok(data) = serde_json::to_value(data) { patch.insert(DATA.into(), data); }
             let diff = self.diff.as_ref().filter(|diff| matches!(diff.source, DiffSource::History { .. }));

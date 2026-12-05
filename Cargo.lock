@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "nanobug-git-plugin"
-version = "0.1.26"
+version = "0.1.37"
 dependencies = [
  "anyhow",
  "nanobug-comparison",
@@ -217,9 +217,20 @@ name = "nanobug-plugin-sdk"
 version = "1.0.0"
 dependencies = [
  "nanobug-comparison",
+ "nanobug-ui-model",
  "roxmltree",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "nanobug-ui-model"
+version = "0.1.0"
+dependencies = [
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

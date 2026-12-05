@@ -1,10 +1,38 @@
 //! Pending changes, persistent selections and explicit local commit operations.
 
 use super::*;
+mod tree;
+pub(super) use tree::Tree;
+
+/// A mutable comparison belongs to one snapshot side and version, independently of commit marks.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Preview {
+    path: String,
+    source: DiffSource,
+    version: String,
+}
+
+impl Preview {
+    /// Bind a read to the small file metadata rather than cloning its text.
+    fn from_file(file: &PendingFile) -> Self {
+        Self { path: file.path.clone(), source: file.source.clone(), version: file.version.clone() }
+    }
+
+    /// Refreshes and ordinary previews address the same pair; only previews are coalesced.
+    pub(super) fn operation_matches(&self, operation: &Value) -> bool {
+        matches!(operation.get("kind").and_then(Value::as_str), Some("diff" | "refresh"))
+            && operation.get("path").and_then(Value::as_str) == Some(self.path.as_str())
+            && operation.get("source") == Some(&json!(self.source))
+    }
+
+    fn matches(&self, diff: &FileDiff) -> bool {
+        diff.path == self.path && diff.source == self.source && diff.version == self.version
+    }
+}
 
 /// Any mutation holds the interaction against a second command until its outcome is known.
 pub(super) fn is_write(operation: &Value) -> bool {
-    !matches!(operation.get("kind").and_then(Value::as_str), Some("probe" | "snapshot" | "check" | "browse" | "refresh" | "history" | "history_detail" | "history_preview" | "commit_detail" | "commit_preview" | "diff" | "merge_file"))
+    !matches!(operation.get("kind").and_then(Value::as_str), Some("probe" | "snapshot" | "work_preview" | "check" | "browse" | "refresh" | "history" | "history_delta" | "history_detail" | "history_preview" | "commit_detail" | "commit_preview" | "diff" | "merge_file"))
 }
 
 #[cfg(test)]
@@ -45,7 +73,9 @@ impl State {
         self.selections.retain(|_, selection| snapshot.files.iter().any(|file|
             file.path == selection.path && file.source == selection.source && file.version == selection.version));
         self.references.rebuild(&snapshot.references, &self.collapsed);
+        self.work_tree.rebuild(&snapshot.files, &self.selections);
         self.snapshot = Some(snapshot);
+        if self.page == Page::Work { self.choose_work_file(false); }
     }
 
     /// Remove the submitted ranges only after Git returned an actual new commit object.
@@ -62,40 +92,144 @@ impl State {
                 }
             }
         }
+        self.work_tree.update_marks(&self.selections);
     }
 
-    /// Resolve the file cursor independently of persistent checkboxes.
+    /// Resolve the file cursor independently of persistent commit marks.
     fn pending_file(&self, row: &str) -> Option<&PendingFile> {
-        self.snapshot.as_ref()?.files.iter().find(|file| file_id(&file.source, &file.path) == row)
+        if let Some(index) = self.work_tree.file_indices.get(row) { return self.snapshot.as_ref()?.files.get(*index); }
+        let (source, path) = if let Some(path) = row.strip_prefix("staged:") { (DiffSource::Staged, path) }
+            else { (DiffSource::Unstaged, row.strip_prefix("unstaged:")?) };
+        self.snapshot.as_ref()?.files.iter().find(|file| file.source == source && file.path == path)
     }
 
-    /// File actions are explicit; staging never toggles the commit checkbox implicitly.
+    /// Reconcile the preview after snapshots; entry explicitly chooses the first visible file order.
+    pub(super) fn choose_work_file(&mut self, first: bool) {
+        let files = self.snapshot.as_ref().map_or(&[][..], |snapshot| snapshot.files.as_slice());
+        let selected = self.selected.get("work-files");
+        let candidate = (!first).then(|| files.iter().find(|file| selected == Some(&file_id(&file.source, &file.path))))
+            .flatten().or_else(|| files.iter().min_by_key(|file| (file.source == DiffSource::Staged, &file.path)))
+            .map(Preview::from_file);
+        if let Some(file) = &candidate {
+            let group = if file.source == DiffSource::Staged { "staged" } else { "unstaged" };
+            self.selected.insert("work-files".into(), file_id(&file.source, &file.path));
+            self.collapsed.remove(group);
+            for (slash, _) in file.path.match_indices('/') {
+                self.collapsed.remove(&format!("file-dir:{group}:{}", &file.path[..slash]));
+            }
+        } else { self.selected.remove("work-files"); }
+        if !candidate.as_ref().is_some_and(|file| self.diff.as_ref().is_some_and(|diff| file.matches(diff))) {
+            self.retire_history();
+        }
+        self.work_file = candidate;
+    }
+
+    /// Cursor movement owns its read request; passive service callbacks cannot execute native tools.
+    pub(super) fn preview_work_file(&mut self, row: &str) -> Option<Value> {
+        if !self.opened || self.page != Page::Work { return None; }
+        let target = Preview::from_file(self.pending_file(row)?);
+        if !self.diff.as_ref().is_some_and(|diff| target.matches(diff)) { self.retire_history(); }
+        self.work_file = Some(target);
+        self.next_work_preview()
+    }
+
+    /// Reuse a loaded or identical in-flight preview; old targets cannot block the newest cursor.
+    pub(super) fn next_work_preview(&self) -> Option<Value> {
+        if !self.opened || self.page != Page::Work { return None; }
+        let file = self.work_file.as_ref()?;
+        if self.pending.values().any(|pending| work::is_write(&pending.operation)
+            || pending.epoch == self.epoch && (pending.work_file.as_ref() == Some(file)
+                || pending.operation.get("kind").and_then(Value::as_str) == Some("work_preview")
+                    && pending.operation.get("path").and_then(Value::as_str) == Some(file.path.as_str())
+                    && pending.operation.get("source") == Some(&json!(file.source)))) { return None; }
+        if self.diff.as_ref().is_some_and(|diff| file.matches(diff)) { return None; }
+        Some(json!({"kind":"diff","source":file.source,"path":file.path}))
+    }
+
+    /// Bundle the current file (or the first fresh file) with the entry snapshot in one helper call.
+    pub(super) fn work_preview_operation(&self) -> Value {
+        let file = self.selected.get("work-files").and_then(|row| self.pending_file(row));
+        json!({"kind":"work_preview","source":file.map(|file| &file.source),"path":file.map(|file| &file.path)})
+    }
+
+    /// Fresh metadata reconciles the cursor before accepting its bundled content, without focus changes.
+    pub(super) fn receive_work_preview(&mut self, snapshot: Snapshot, diff: Option<FileDiff>) {
+        self.receive_snapshot(snapshot);
+        if self.opened && self.page == Page::Work && diff.as_ref().is_some_and(|diff|
+            self.work_file.as_ref().is_some_and(|file| file.matches(diff))) { self.diff = diff; }
+    }
+
+    /// Toggle a whole subtree on its staging side, including files hidden by collapsed nodes.
+    /// A partial file selection counts as incomplete, so the first toggle selects every change.
+    fn toggle_directory_selection(&mut self, row: &str) -> Vec<String> {
+        let scope = self.pending_file(row).map(|file| (file.source.clone(), file.path.rsplit_once('/').map_or("", |(parent, _)| parent).to_owned()))
+            .or_else(|| row.strip_prefix("file-dir:").and_then(|row| row.split_once(':'))
+                .map(|(group, directory)| (if group == "staged" { DiffSource::Staged } else { DiffSource::Unstaged }, directory.to_owned())))
+            .or_else(|| row.strip_prefix("group:").map(|group|
+                (if group == "staged" { DiffSource::Staged } else { DiffSource::Unstaged }, String::new())));
+        let Some((source, directory)) = scope else { return vec![]; };
+        let prefix = format!("{directory}/");
+        let mut selected: BTreeMap<_, _> = self.snapshot.iter().flat_map(|snapshot| &snapshot.files).filter(|file|
+            file.source == source && (directory.is_empty() || file.path.starts_with(&prefix)))
+            .map(|file| (file_id(&file.source, &file.path), Selection {
+                path: file.path.clone(), source: file.source.clone(), version: file.version.clone(), changes: None })).collect();
+        // Merge ordered keys to keep long shared path prefixes out of repeated tree lookups.
+        let mut existing = self.selections.iter().peekable();
+        let complete = selected.iter().all(|(id, file)| {
+            while existing.peek().is_some_and(|(candidate, _)| *candidate < id) { existing.next(); }
+            existing.peek().is_some_and(|(candidate, selection)|
+                *candidate == id && selection.version == file.version && selection.changes.is_none())
+        });
+        let changed = selected.keys().cloned().collect();
+        if complete {
+            self.selections.retain(|_, selection| selection.source != source
+                || !(directory.is_empty() || selection.path.starts_with(&prefix)));
+        } else {
+            self.selections.append(&mut selected);
+        }
+        changed
+    }
+
+    /// File actions are explicit; staging never toggles commit marks implicitly.
     pub(super) fn work_action(&mut self, action: &str, argument: &Value, pane: &str, row: &str) -> Option<Value> {
         self.menu = None;
+        let mut changed = Vec::new();
         match action {
+            "enter-work-files" if self.page == Page::Work => {
+                self.focus("work-files");
+                self.choose_work_file(false);
+                return self.next_work_preview();
+            }
             "open-working-file" => {
                 if row.starts_with("group:") || row.starts_with("file-dir:") {
                     let id = row.strip_prefix("group:").unwrap_or(row).to_owned();
                     if !self.collapsed.remove(&id) { self.collapsed.insert(id); }
                     return None;
                 }
-                if let Some(file) = self.pending_file(row) {
-                    let operation = json!({"kind":"diff","source":file.source,"path":file.path});
+                if self.page == Page::Work && self.pending_file(row).is_some() {
                     self.selected.insert("work-files".into(), row.into());
-                    return Some(operation);
+                    let operation = self.preview_work_file(row);
+                    self.focus("new");
+                    return operation;
                 }
             }
             "check-file" => {
                 if let Some(file) = self.pending_file(row).cloned() {
                     let id = file_id(&file.source, &file.path);
+                    changed.push(id.clone());
                     if self.selections.remove(&id).is_none() {
                         self.selections.insert(id, Selection { path: file.path, source: file.source, version: file.version, changes: None });
                     }
+                } else {
+                    changed = self.toggle_directory_selection(row);
                 }
             }
-            "stage-file" => {
-                let file = self.pending_file(row).or_else(|| self.diff.as_ref().and_then(|diff|
+            "check-directory" => changed = self.toggle_directory_selection(row),
+            "stage-file" | "toggle-stage-file" => {
+                let file = self.pending_file(row).or_else(|| (pane != "work-files").then_some(())
+                    .and_then(|_| self.diff.as_ref()).and_then(|diff|
                     self.snapshot.as_ref()?.files.iter().find(|file| file.path == diff.path && file.source == diff.source)))?;
+                if action == "stage-file" && file.source == DiffSource::Staged { return None; }
                 return Some(json!({"kind":if file.source == DiffSource::Staged {"unstage"} else {"stage"},"path":file.path,"version":file.version}));
             }
             "add-lines" | "remove-lines" => {
@@ -108,6 +242,7 @@ impl State {
                 let end = range[1].as_u64().unwrap_or(start as u64) as usize;
                 let old = argument.get("side").and_then(Value::as_str).unwrap_or(pane) == "old";
                 let id = file_id(&diff.source, &diff.path);
+                changed.push(id.clone());
                 let previous = self.selections.get(&id).filter(|selection| selection.version == diff.version);
                 let previous_ids = previous.and_then(|selection| selection.changes.as_deref()).unwrap_or_default();
                 let whole = previous.is_some_and(|selection| selection.changes.is_none());
@@ -136,6 +271,15 @@ impl State {
             }
             _ => {}
         }
+        if matches!(action, "check-file" | "check-directory" | "add-lines" | "remove-lines") {
+            self.work_tree.update_changed(&self.selections, &changed);
+        }
+        if pane == "work-files" && matches!(action, "check-file" | "check-directory") {
+            // Checkbox clicks can move the native cursor without a separate selection callback.
+            self.selected.insert(pane.into(), row.into());
+            self.focus("work-files");
+            return None;
+        }
         None
     }
 
@@ -145,7 +289,8 @@ impl State {
         let Some(menu) = &mut self.menu else { return; };
         if pane == "work-files" && !row.is_empty() {
             menu.items.push(MenuItem { label: "勾选 / 取消提交文件".into(), action: "check-file".into(), argument: json!({"id":row}), disabled: false });
-            menu.items.push(MenuItem { label: "暂存 / 取消暂存".into(), action: "stage-file".into(), argument: json!({"id":row}), disabled: false });
+            menu.items.push(MenuItem { label: "切换当前目录全选".into(), action: "check-directory".into(), argument: json!({"id":row}), disabled: false });
+            menu.items.push(MenuItem { label: "暂存 / 取消暂存".into(), action: "toggle-stage-file".into(), argument: json!({"id":row}), disabled: false });
         }
         if ["new", "old"].contains(&pane) {
             let mut context = self.menu_context.clone();

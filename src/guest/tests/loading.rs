@@ -81,6 +81,74 @@ fn closed_browse_caches_history_without_reopening_or_stealing_another_section() 
     assert!(state.action("select", &json!({"pane":"tags","id":"tag"})).is_none());
 }
 
+/// Branch navigation must keep the last accepted list until its replacement is complete.
+#[test]
+fn switching_branch_keeps_published_history_while_read_is_pending() {
+    let mut state = State { opened: true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let initial = state.handle(input(PluginEvent::Ui { action: "select".into(),
+        argument: json!({"pane":"history","id":"a".repeat(40)}) }, ""));
+    let before = state.history_revision;
+    assert!(initial.surface.unwrap().panel.unwrap().list_snapshots.contains_key("history"));
+    let switched = state.handle(input(PluginEvent::Ui { action: "enter-reference".into(),
+        argument: json!({"pane":"remote","id":"refs/remotes/origin/feature"}) }, ""));
+    assert_eq!(state.history.len(), 1, "pending branch reads must not blank the history");
+    assert_eq!(state.history_revision, before);
+    let panel = switched.surface.unwrap().panel.unwrap();
+    assert!(panel.list_snapshots["history"].retain_rows);
+    assert!(state.next_history_operation().is_none(), "do not page the displayed old branch");
+}
+
+/// Produce an authoritative ordered page with sparse summaries, as the native helper does.
+fn delta(commits: &[Commit], missing: Vec<Commit>, more: bool) -> Reply {
+    Reply::HistoryDelta { entries: commits.iter().map(|commit| HistoryEntry {
+        oid: commit.oid.clone(), references: commit.references.clone(), parents: commit.parents.clone(),
+    }).collect(), commits: missing, more }
+}
+
+#[test]
+fn incremental_switch_reuses_common_commits_returns_from_cache_and_rejects_stale_data() {
+    let mut state = State { opened: true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let common = state.history[0].clone();
+    let mut added = common.clone();
+    added.oid = "c".repeat(40); added.subject = "new branch change".into(); added.parents = vec![common.oid.clone()];
+    let enter = |state: &mut State, branch: &str| state.handle(input(PluginEvent::Ui {
+        action: "enter-reference".into(), argument: json!({"pane":"local","id":branch}) }, ""));
+    let first = enter(&mut state, "refs/heads/first");
+    let second = enter(&mut state, "refs/heads/second");
+    result(&mut state, first.services[0].token, delta(std::slice::from_ref(&added), vec![added.clone()], false));
+    assert_eq!(state.history[0].oid, common.oid);
+    assert!(state.history_switch.is_some(), "superseded data cannot finish the active transition");
+    result(&mut state, second.services[0].token, delta(&[added.clone(), common.clone()], vec![added.clone()], false));
+    assert_eq!(state.history.iter().map(|commit| &commit.oid).collect::<Vec<_>>(), [&added.oid, &common.oid]);
+    assert!(state.history_switch.is_none());
+    let back = enter(&mut state, "refs/heads/team/main");
+    assert!(operation(&back)["known"].as_array().unwrap().contains(&json!(common.oid)));
+    result(&mut state, back.services[0].token, delta(std::slice::from_ref(&common), vec![], false));
+    assert_eq!(state.history.len(), 1);
+    assert_eq!(state.history[0].subject, common.subject);
+    let again = enter(&mut state, "refs/heads/second");
+    assert!(operation(&again)["known"].as_array().unwrap().contains(&json!(added.oid)));
+    result(&mut state, again.services[0].token, delta(&[added.clone(), common], vec![], false));
+    assert_eq!(state.history[0].subject, added.subject);
+    assert_eq!(serde_json::to_value(&state.history_graph).unwrap(), serde_json::to_value(graph::rows(&state.history).unwrap()).unwrap());
+}
+
+#[test]
+fn incomplete_delta_keeps_accepted_data_and_allows_retry() {
+    let mut state = State { opened: true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let entered = state.handle(input(PluginEvent::Ui { action: "enter-reference".into(),
+        argument: json!({"pane":"local","id":"refs/heads/missing"}) }, ""));
+    let mut missing = detail().commit; missing.oid = "c".repeat(40);
+    let failed = result(&mut state, entered.services[0].token, delta(&[missing], vec![], false));
+    assert_eq!(state.history[0].oid, "a".repeat(40));
+    assert_eq!(state.history_ref, "refs/heads/team/main");
+    assert!(state.history_switch.is_none());
+    assert!(failed.surface.unwrap().panel.unwrap().notice.unwrap().message.contains("增量不完整"));
+}
+
 #[test]
 fn empty_repository_retries_bundled_browse_on_refresh_and_keeps_section_focus() {
     let mut state = State { opened: true, ..State::default() };

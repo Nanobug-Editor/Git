@@ -26,10 +26,12 @@ pub fn execute(root: &Path, request: Request) -> Response {
         let _write_guard = match &request.operation {
             Operation::Probe
             | Operation::Snapshot
+            | Operation::WorkPreview { .. }
             | Operation::Check { .. }
             | Operation::Browse { .. }
             | Operation::Refresh { .. }
             | Operation::History { .. }
+            | Operation::HistoryDelta { .. }
             | Operation::HistoryDetail { .. }
             | Operation::CommitDetail { .. }
             | Operation::CommitPreview { .. }
@@ -65,6 +67,8 @@ pub fn execute(root: &Path, request: Request) -> Response {
             Operation::Snapshot => Ok(Reply::Snapshot {
                 snapshot: snapshot(&git)?,
             }),
+            Operation::WorkPreview { source, path } => Ok(pending::preview(
+                &git, snapshot(&git)?, source.as_ref(), path.as_deref(), String::new())),
             Operation::Browse { reference, limit } => browse::initial(&git, reference.as_deref(), limit),
             Operation::Check { snapshot_fingerprint, reference, tip, limit } =>
                 browse::check(&git, &snapshot_fingerprint, reference.as_deref(), tip.as_deref(), limit),
@@ -85,6 +89,7 @@ pub fn execute(root: &Path, request: Request) -> Response {
                 skip,
                 limit,
             } => history::history(&git, &reference, skip, limit),
+            Operation::HistoryDelta { reference, known } => history::switch(&git, &reference, &known),
             Operation::HistoryDetail { reference, skip, limit, commit, parent } =>
                 history::expanded_detail(&git, &reference, skip, limit, &commit, parent),
             Operation::CommitDetail { commit, parent } => Ok(Reply::CommitDetail {

@@ -197,6 +197,37 @@ fn history_keeps_true_topology_despite_skewed_dates_and_excludes_other_branches(
     );
 }
 
+/// Sparse reads must agree with Git's real DAG ordering, including side branches and moved tags.
+#[test]
+fn branch_delta_fetches_only_unknown_summaries_and_refreshes_decorations() {
+    let dag = Dag::new();
+    let (main, _) = dag.page("refs/heads/main", 0, 100);
+    let known: Vec<_> = main.iter().map(|commit| commit.oid.clone()).collect();
+    let read = |reference: &str| request(dag.directory.path(), &dag.executable,
+        Operation::HistoryDelta { reference: reference.into(), known: known.clone() }).result.unwrap();
+    let Reply::HistoryDelta { entries, commits, more } = read("refs/heads/topic") else { panic!("delta") };
+    assert!(commits.is_empty(), "shared commit summaries must not be returned again");
+    assert!(!more);
+    let (topic, _) = dag.page("refs/heads/topic", 0, 100);
+    assert_eq!(entries.iter().map(|row| &row.oid).collect::<Vec<_>>(), topic.iter().map(|commit| &commit.oid).collect::<Vec<_>>());
+    let Reply::HistoryDelta { entries, commits, more } = read("refs/heads/unselected") else { panic!("delta") };
+    assert!(!more);
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].oid, dag.unrelated);
+    assert_eq!(entries.iter().map(|row| &row.oid).collect::<Vec<_>>(), [&dag.unrelated, &dag.root]);
+    dag.git(&["tag", "delta-tag", &dag.root]);
+    let Reply::HistoryDelta { entries, commits, .. } = read("refs/heads/main") else { panic!("delta") };
+    assert!(commits.is_empty());
+    assert!(entries.iter().find(|row| row.oid == dag.root).unwrap().references.contains("tag: delta-tag"));
+    dag.git(&["tag", "-f", "delta-tag", &dag.head]);
+    let Reply::HistoryDelta { entries, commits, .. } = read("refs/heads/main") else { panic!("delta") };
+    assert!(commits.is_empty());
+    assert!(!entries.iter().find(|row| row.oid == dag.root).unwrap().references.contains("delta-tag"));
+    assert!(entries[0].references.contains("tag: delta-tag"));
+    assert_eq!(entries.iter().map(|row| (&row.oid, &row.parents)).collect::<Vec<_>>(),
+        main.iter().map(|commit| (&commit.oid, &commit.parents)).collect::<Vec<_>>());
+}
+
 /// One helper request returns anchored neighboring rows and details against a real selected parent.
 #[test]
 fn expanded_page_reads_history_and_parent_detail_without_modifying_repository() {

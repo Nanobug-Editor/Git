@@ -9,6 +9,8 @@ mod loading;
 mod preview;
 mod persistence;
 mod pagination;
+mod working;
+mod publication;
 mod file_changes;
 
 fn input(event: PluginEvent, draft: &str) -> Input {
@@ -22,8 +24,13 @@ fn sidebar_previews_keep_four_content_rows_and_one_expanded_section() {
     let mut actions_visible = false;
     for section in ["local", "tags", "remote", "commit", "remote", "commit", "tags", "local"] {
         actions_visible |= section == "commit";
-        let output = state.handle(input(PluginEvent::Ui { action: "section".into(),
-            argument: json!({"section": section}) }, "retained draft"));
+        let event = if state.section == "commit" {
+            let panel = state.panel();
+            let pane = panel.panes.iter().find(|pane| pane.id == "commit").unwrap();
+            let binding = pane.bindings.iter().find(|binding| binding.argument["section"] == section).unwrap();
+            PluginEvent::Ui { action: binding.action.clone(), argument: binding.argument.clone() }
+        } else { PluginEvent::Ui { action: "section".into(), argument: json!({"section": section}) } };
+        let output = state.handle(input(event, "retained draft"));
         let panel = output.surface.unwrap().panel.unwrap();
         panel.validate().unwrap();
         let layout = serde_json::to_value(&panel.layout).unwrap();
@@ -36,7 +43,7 @@ fn sidebar_previews_keep_four_content_rows_and_one_expanded_section() {
         if actions_visible {
             assert_eq!(sidebar[3]["node"], json!({"type":"pane_with_footer", "id":"commit", "footer":"commit-buttons", "rows":2}));
         }
-        assert_eq!(panel.focus.as_deref(), Some(section));
+        assert_eq!(panel.focus.as_deref(), Some(if section == "commit" { "work-files" } else { section }));
         assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
             Content::Text { document } if document.text == "retained draft")));
     }
@@ -44,12 +51,40 @@ fn sidebar_previews_keep_four_content_rows_and_one_expanded_section() {
 
 fn deliver(state: &mut State, operation: &Value, reply: Reply, revision: Option<u64>) -> Option<Value> {
     let value = json!({"code":0,"truncated":false,"stdout":serde_json::to_string(&Response { result: Ok(reply) }).unwrap(),"stderr":""});
-    state.receive(operation, &Ok(value), revision, false)
+    state.receive(operation, &Ok(value), revision)
 }
 
 fn snapshot() -> Snapshot {
     Snapshot { root: "C:/repos/project".into(), head: Some("a".repeat(40)), branch: Some("main".into()),
         references: vec![], files: vec![], remotes: vec![], upstream: None, merge: None }
+}
+
+/// Status refreshes only change the draft's display hint, including staged and untracked files.
+#[test]
+fn commit_placeholder_follows_local_changes_without_mutating_draft() {
+    let mut state = State { opened: true, ..State::default() };
+    let document = |state: &State| {
+        let panel = state.panel();
+        panel.validate().unwrap();
+        let Content::Text { document } = &panel.panes.iter().find(|pane| pane.id == "commit").unwrap().content else { panic!() };
+        document.clone()
+    };
+    assert!(document(&state).placeholder.is_empty(), "loading is not a clean working tree");
+    state.update_snapshot(snapshot());
+    assert_eq!(document(&state).placeholder, "暂无文件更改");
+    for (source, status) in [(DiffSource::Unstaged, "M"), (DiffSource::Staged, "A"), (DiffSource::Unstaged, "??")] {
+        let mut changed = snapshot();
+        changed.files.push(PendingFile { path: "file.rs".into(), source, status: status.into(), version: "1".into() });
+        state.update_snapshot(changed);
+        assert_eq!(document(&state).placeholder, "请输入描述");
+        assert!(document(&state).text.is_empty());
+    }
+    state.draft = "retained draft".into();
+    let revision = state.draft_revision;
+    state.update_snapshot(snapshot());
+    assert_eq!(document(&state).placeholder, "暂无文件更改");
+    assert_eq!(document(&state).text, "retained draft");
+    assert_eq!(state.draft_revision, revision);
 }
 
 /// Every reference leaf uses plugin artwork while typed-looking directory names stay generic.
@@ -257,7 +292,12 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     assert_eq!(details["type"], "split");
     assert_eq!(details["axis"], "horizontal");
     assert!(panel.panes.iter().any(|pane| pane.id == "message" && matches!(&pane.content,
-        Content::Text { document } if document.presentation.soft_wrap && document.read_only)));
+        Content::Text { document } if document.presentation.soft_wrap && document.read_only
+            && matches!(document.presentation.gutter, nanobug_plugin_sdk::panel::GutterSide::Hidden))));
+    assert!(panel.panes.iter().any(|pane| pane.id == "commit" && matches!(&pane.content,
+        Content::Text { document } if document.draft && !document.read_only
+            && matches!(document.normal_mode, nanobug_plugin_sdk::panel::NormalMode::Navigation)
+            && matches!(document.presentation.gutter, nanobug_plugin_sdk::panel::GutterSide::Hidden))));
     assert!(!panel.panes.iter().any(|pane| pane.id == "operation-status"));
     let collapsed = state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"files"}) }, ""));
     let panel = collapsed.surface.unwrap().panel.unwrap();
@@ -311,8 +351,9 @@ fn history_graph_is_cached_across_navigation_and_paging_uses_an_immutable_tip() 
     assert_eq!(state.history_graph.len(), state.history.len());
     state.panel().validate().unwrap();
     state.action("enter-reference", &json!({"pane":"local", "id":"refs/heads/other"}));
-    assert!(state.history_graph.is_empty());
-    assert!(state.history_tip.is_none());
+    assert_eq!(state.history_graph.len(), 4);
+    assert_eq!(state.history_tip.as_deref(), Some("merge"));
+    assert!(state.history_switch.is_some());
     assert!(!state.history_more);
 }
 

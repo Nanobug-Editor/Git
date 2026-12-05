@@ -1,6 +1,8 @@
 //! History and parent-relative changed files from real object IDs.
 
 use super::{Git, failure};
+mod delta;
+pub(super) use delta::switch;
 use crate::protocol::{ChangedFile, Commit, CommitDetail, Failure, Reply};
 
 /// Return a topological page of `reference` after `skip`, checking one row beyond `limit`.
@@ -67,6 +69,11 @@ fn log(
         &revision,
         "--",
     ])?;
+    parse_commits(&output)
+}
+
+/// Decode the shared bounded log format for sequential pages and sparse object batches.
+fn parse_commits(output: &str) -> Result<Vec<Commit>, Failure> {
     let fields: Vec<_> = output.split('\0').collect();
     let mut commits = Vec::new();
     for row in fields.chunks(7) {
