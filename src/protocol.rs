@@ -10,9 +10,9 @@ mod compact;
 mod cache;
 pub use cache::snapshot_fingerprint;
 
-/// Native tool replies containing complete diff documents have a separate finite payload budget.
+/// Complete repository snapshots and diff documents share a finite data payload budget.
 pub const MAX_DIFF_REPLY_BYTES: usize = 8 * 1024 * 1024;
-/// Other requests and refreshed repository summaries retain their original bounded budget.
+/// Requests and small control replies retain their original bounded budget.
 pub const MAX_CONTROL_BYTES: usize = 256 * 1024;
 /// Branch switches exchange a bounded first page and a bounded set of reusable commit identities.
 pub const HISTORY_PAGE_SIZE: usize = 100;
@@ -37,12 +37,72 @@ pub struct Request {
 pub struct RepositoryVersion {
     pub head: Option<String>,
     pub branch: Option<String>,
+    /// Optional fixed menu identity; checked under the common-repository write lock.
+    #[serde(default)]
+    pub target: Option<RepositoryTarget>,
+}
+
+/// Stable worktree and selected ref identities, independent of later cursor movement.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RepositoryTarget {
+    pub root: String,
+    pub common_dir: String,
+    pub reference: Option<Reference>,
+}
+
+/// One explicit UI plan, retained through save coordination and consumed at most once.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperationPlan {
+    pub id: String,
+    pub expected: RepositoryVersion,
+    pub operation: Operation,
 }
 
 /// Explicit operations; navigation is separate from repository writes.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    MenuEligibility {head:String,commits:Vec<String>,#[serde(default)] references:Vec<String>},
+    PrepareWorktree {source:String,branch:String,create:bool,parent:String,name:String,force:bool,#[serde(default)] upstream:Option<String>},
+    CreateWorktree {source:String,branch:String,create:bool,parent:String,name:String,force:bool,#[serde(default)] upstream:Option<String>},
+    PrepareFixup {target:String,selections:Vec<Selection>,message:String,squash:bool,strategy:String},
+    Fixup {plan:RewritePlan,selections:Vec<Selection>,message:String,squash:bool,strategy:String},
+    ResumeFixup,
+    PrepareRewrite {commits:Vec<String>,action:String},
+    Rewrite {plan:RewritePlan},
+    Rebase {reference:String},
+    CheckoutRebase {reference:String,base:String,base_ref:Option<String>,local_name:Option<String>},
+    ContinueOperation {action:String},
+    /// Confirm only the selected changes at an owned replay stop; native Git clears its marker.
+    CommitReplay {stopped:String,message:String,selections:Vec<Selection>,expected_head:Option<String>},
+    AmendPausedReview,
+    AmendPaused {head:String,message:String,fingerprint:String},
+    Update {remote:Option<String>,branch:Option<String>,rebase:bool,set_upstream:bool},
+    PushReview {source:String,remote:Option<String>,branch:Option<String>,force:bool},
+    PushExact {source:String,remote:String,branch:String,previous:Option<String>,force:bool},
+    ResetReview {target:String,mode:String},
+    Reset {target:String,mode:String,fingerprint:String},
+    UndoCommit {commit:String,name:String,previous_draft:String},
+    SelectChangeSet {id:String,previous_draft:String},
+    ReplayReview {items:Vec<ReplayItem>,revert:bool},
+    Replay {items:Vec<ReplayItem>,revert:bool},
+    /// Preserve local changes under an independent identity before a previously blocked operation.
+    Smart {operation:Box<Operation>,strategy:String,force:bool},
+    Preservations,
+    RestorePreserved {id:String,action:String},
+    FilePlan {source:DiffSource,path:String,version:String,delete:bool},
+    CompareLocal { revision:String },
+    /// Aggregate selected changes oldest first, without modifying the real index or worktree.
+    ExportPatch { commits:Vec<String>, base:String, reverse:bool, encoding:String, destination:Option<String>, overwrite:bool },
+    /// Browse one immutable tree directory; never recurse into unopened children.
+    RevisionTree { revision:String, path:String, skip:usize },
+    /// Read one immutable object, independent from a same-named worktree file.
+    RevisionBlob { revision:String, path:String },
+    /// Direct topological neighbors; timestamps and loaded-page positions are not ancestry.
+    Related { commit:String, children:bool },
+    /// The helper unwraps a single non-nested plan under its common-directory write lock.
+    ExecutePlan { plan: Box<OperationPlan> },
     /// Validate the selected executable without needing a repository.
     Probe,
     /// Read references and current repository state without changing checkout.
@@ -141,10 +201,16 @@ pub enum Operation {
     Checkout {
         branch: String,
     },
+    /// Explicitly inspect an immutable commit or tag without moving a local branch.
+    CheckoutRevision { revision: String },
     CreateBranch {
         name: String,
         start: String,
     },
+    /// A reference form binds its start OID and explicitly opts into checkout or annotation.
+    CreateReference { name: String, start: String, tag: bool, checkout: bool, message: Option<String> },
+    /// Renaming a local ref never renames its remote; unlinking its upstream is optional.
+    RenameReference { branch: String, name: String, unset_upstream: bool },
     RenameBranch {
         branch: String,
         name: String,
@@ -152,6 +218,10 @@ pub enum Operation {
     DeleteBranch {
         branch: String,
     },
+    /// Delete exactly the displayed local, remote-tracking or tag object after confirmation.
+    DeleteReference { reference: String, oid: String, force: bool },
+    /// Recovery only creates an absent name from an object retained by this application's deletion.
+    RestoreReference { reference: String, oid: String },
     Fetch {
         remote: String,
     },
@@ -179,6 +249,8 @@ pub enum Operation {
     MergeFile {
         path: String,
     },
+    /// Resolve binary, symlink, or deleted-side conflicts from an exact index stage.
+    ResolveMergeFile {path:String,version:String,side:u8},
     /// Transform an unsaved result; writing remains a separate explicit action.
     TransformMerge {
         path: String,
@@ -209,6 +281,20 @@ pub struct Response {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
+    MenuEligibility {disabled:std::collections::BTreeMap<String,String>},
+    WorktreeCreated {path:String,message:String},
+    RewritePlan {plan:RewritePlan},
+    Choices {title:String,choices:Vec<OperationChoice>},
+    LocalChanges {snapshot:Snapshot,draft:String},
+    Review {title:String,lines:Vec<String>,operation:Box<Operation>},
+    Blocked {operation:Box<Operation>,paths:Vec<String>,untracked:bool,force_allowed:bool},
+    Preservations {records:Vec<Preservation>},
+    FilePlan {file_operation:nanobug_plugin_sdk::FileOperation},
+    LocalFiles { revision:String, files:Vec<ChangedFile> },
+    Patch { text:String },
+    RevisionTree { revision:String, path:String, #[serde(rename="tree_entries")] entries:Vec<TreeEntry>, more:bool },
+    RevisionBlob { revision:String, path:String, mode:String, text:String, binary:Option<Vec<u8>> },
+    Related { targets:Vec<String> },
     /// Passive cache validation never rereads immutable historical file contents.
     Checked {
         fingerprint: String,
@@ -305,6 +391,9 @@ pub enum Reply {
         snapshot: Snapshot,
         message: String,
         commit: Option<String>,
+        /// Reviewed linear rewrite identities, used to retain selection after refreshing history.
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        rewritten: std::collections::BTreeMap<String, String>,
         #[serde(default)]
         recovery_required: bool,
     },
@@ -324,6 +413,21 @@ pub enum Reply {
         push_error: Option<Failure>,
     },
 }
+
+/// Durable recovery metadata contains object identities and phases, never executable UI events.
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct Preservation {
+    pub id:String,pub root:String,pub strategy:String,pub state:String,pub head:String,
+    pub object:Option<String>,pub error:String,
+    #[serde(default)] pub files:Vec<String>,
+    #[serde(default)] pub branch:Option<String>,
+    #[serde(default)] pub created_unix_ms:u64,
+    #[serde(default)] pub operation:String,
+}
+
+/// Direct child of a Git tree; gitlinks and symlinks retain their actual object kind/mode.
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct TreeEntry {pub path:String,pub oid:String,pub kind:String,pub mode:String}
 
 /// Decorations and visible parents are refreshed even when the immutable summary is cached.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -355,7 +459,9 @@ impl Response {
     pub fn encode_bounded(self) -> Result<Vec<u8>, serde_json::Error> {
         let bytes = serde_json::to_vec(&self)?;
         let limit = match &self.result {
-            Ok(Reply::Diff { .. } | Reply::Refreshed { .. } | Reply::WorkPreview { .. } | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. }) => MAX_DIFF_REPLY_BYTES,
+            Ok(Reply::Snapshot { .. } | Reply::Browse { .. } | Reply::Checked { .. } | Reply::Updated { .. }
+                | Reply::Diff { .. } | Reply::Refreshed { .. } | Reply::WorkPreview { .. }
+                | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. } | Reply::RevisionBlob{..} | Reply::RevisionTree{..} | Reply::Patch{..} | Reply::FilePlan{..}) => MAX_DIFF_REPLY_BYTES,
             _ => MAX_CONTROL_BYTES,
         };
         if bytes.len() <= limit {
@@ -380,7 +486,7 @@ impl Response {
                     history_error: Some(refresh_error.clone()),
                 }) };
                 let bytes = serde_json::to_vec(&fallback)?;
-                if bytes.len() <= MAX_CONTROL_BYTES { return Ok(bytes); }
+                if bytes.len() <= MAX_DIFF_REPLY_BYTES { return Ok(bytes); }
                 Err(Failure { message: refresh_error, code: None, stderr: String::new(), dependencies: Vec::new() })
             }
             Ok(Reply::CommitPreview { detail, .. }) => {
@@ -460,8 +566,13 @@ impl Response {
 /// Read-only state, bound to the actual repository containing the project.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Snapshot {
+    #[serde(default)] pub change_sets:Vec<LocalChangeSet>,
+    #[serde(default)] pub active_change_set:Option<String>,
     /// Canonical top-level working tree directory.
     pub root: String,
+    /// Canonical common Git directory distinguishes linked worktrees and replaced repositories.
+    #[serde(default)]
+    pub common_dir: String,
     /// Current commit, absent for a newly initialized repository.
     pub head: Option<String>,
     /// Checked-out local branch, absent in detached HEAD state.
@@ -472,11 +583,29 @@ pub struct Snapshot {
     pub files: Vec<PendingFile>,
     /// Named remotes available for an explicit destination choice.
     pub remotes: Vec<String>,
+    /// URLs are metadata only; supported hosting mappings generate browser actions locally.
+    #[serde(default)]
+    pub remote_urls: std::collections::BTreeMap<String,String>,
     /// Current branch's configured push association, independent of the browsed reference.
     pub upstream: Option<Upstream>,
     /// Unmerged paths and whether this plugin owns the merge completion workflow.
     pub merge: Option<MergeState>,
 }
+
+/// Durable local grouping remains separate from Git's index and the UI's commit checkboxes.
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct LocalChangeSet {pub id:String,pub name:String,pub message:String,pub files:Vec<String>,pub source:String,pub state:String}
+
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct ReplayItem {pub oid:String,pub mainline:Option<usize>}
+
+/// Reviewed immutable membership plus editable action/order/message; execution revalidates the branch.
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct RewritePlan {pub head:String,pub branch:String,pub base:Option<String>,pub entries:Vec<RewriteEntry>}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct RewriteEntry {pub oid:String,pub action:String,pub message:String}
+#[derive(Clone,Debug,Deserialize,Serialize)]
+pub struct OperationChoice {pub label:String,pub operation:Operation}
 
 /// A selectable item in one of the two pending-change file trees.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -500,6 +629,9 @@ pub struct MergeState {
     pub conflicts: Vec<String>,
     pub plugin_started: bool,
     pub source: Option<String>,
+    #[serde(default)] pub operation:String,
+    /// Immutable commit currently stopped at a cherry-pick/revert conflict, if still uncommitted.
+    #[serde(default)] pub stopped:Option<String>,
 }
 
 /// Persistent user selection, separate from cursor and temporary Vim visual ranges.
@@ -573,6 +705,8 @@ pub struct CommitDetail {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiffSource {
+    /// Shared local document versus this immutable Git revision.
+    Local { revision:String },
     /// New commit versus its selected true parent.
     History { commit: String, parent: usize },
     /// Index versus HEAD.
@@ -593,6 +727,9 @@ pub struct ChangedFile {
 /// An immutable text side of an ordinary comparison.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TextVersion {
+    /// Non-text bytes are never admitted to the editor's UTF-8 model or hunk writes.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub binary: Option<Vec<u8>>,
     /// Native editor source, never containing alignment padding.
     pub text: String,
     /// Absent versions are empty panes, distinct from an empty existing file.

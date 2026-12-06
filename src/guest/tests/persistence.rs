@@ -196,14 +196,39 @@ fn previewed() -> (State, BTreeMap<String, Value>) {
     state.detail = Some(CommitDetail { commit: commit.clone(), parent: 0,
         files: vec![ChangedFile { path: "src/a.rs".into(), status: "A".into() }] });
     state.diff = Some(FileDiff { path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
-        old: TextVersion { text: String::new(), exists: false, mode: "100644".into() },
-        new: TextVersion { text: "let value = 42;\n".into(), exists: true, mode: "100644".into() },
+        old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
+        new: TextVersion { binary: None, text: "let value = 42;\n".into(), exists: true, mode: "100644".into() },
         version: "immutable".into(), rows: vec![], changes: vec![] });
     state.persist_data = true;
     saved.extend(state.checkpoint_patch());
     assert!(saved["git.diff"].is_string());
     assert!(saved["git.data"].get("diff").is_none());
     (state, saved)
+}
+
+/// Cold local comparisons restore cached geometry first, then acquire fresh grants, never writes.
+#[test]
+fn local_comparison_restores_origin_and_rebinds_without_replaying_menu(){
+    let (mut before,mut saved)=previewed();
+    let revision="a".repeat(40);let files=before.detail.as_ref().unwrap().files.clone();
+    let diff=before.diff.take();
+    before.start_local_compare(revision.clone());before.receive_local_files(revision.clone(),files);
+    before.diff=diff;
+    before.diff.as_mut().unwrap().source=DiffSource::Local{revision};
+    before.bound_paths.insert(format!("{}/src/a.rs",before.snapshot.as_ref().unwrap().root),999);
+    before.focus("new");before.persist_data=true;saved.extend(before.checkpoint_patch());
+    let (mut cold,loaded)=restored(saved);
+    assert!(cold.page==Page::Local);assert!(cold.bound_paths.is_empty());
+    assert!(loaded.services.is_empty());assert!(cold.context_menu.is_none() && cold.pending.is_empty());
+    assert!(cold.local_compare.as_ref().unwrap().origin==Page::Detail);
+    let cached=loaded.surface.unwrap().panel.unwrap();
+    let identity=match &cached.panes.iter().find(|pane|pane.id=="new").unwrap().content{Content::Text{document}=>{assert!(document.read_only&&document.binding.is_none());document.id.clone()},_=>panic!()};
+    let opened=command(&mut cold);assert!(matches!(opened.services[0].operation,Service::BindProjectDocument{..}));
+    let bound=cold.handle(enabled(PluginEvent::ServiceResult{result:nanobug_plugin_sdk::ServiceResult{token:opened.services[0].token,value:Ok(json!({"handle":71}))}}));
+    let panel=bound.surface.unwrap().panel.unwrap();
+    assert!(matches!(&panel.panes.iter().find(|pane|pane.id=="new").unwrap().content,Content::Text{document} if document.binding==Some(71)&&!document.read_only&&document.id==identity));
+    cold.action("escape",&Value::Null);assert_eq!(cold.focus,"local-files");
+    let back=cold.action("escape",&Value::Null).unwrap();assert_eq!(back["kind"],"commit_preview");assert!(cold.page==Page::Detail);assert!(cold.diff.is_none());
 }
 
 #[test]
@@ -230,6 +255,85 @@ fn immutable_diff_restores_complete_once_then_retains_documents_on_open() {
     assert!(document.retain_content);
     assert_eq!(document.id, identity);
     assert!(document.text.is_empty());
+}
+
+/// Escape follows the existing navigation chain but cannot dismiss its outermost window.
+#[test]
+fn escape_returns_to_references_and_keeps_the_panel_open() {
+    let (mut state, _) = previewed();
+    for (from, expected) in [("new", "files"), ("files", "history"),
+        ("history", "local"), ("local", "local"), ("local", "local")] {
+        let output = state.handle(enabled(PluginEvent::Ui { action: "escape".into(),
+            argument: json!({"pane":from,"focus":from}) }));
+        let panel = output.surface.unwrap().panel.unwrap();
+        assert!(!panel.closed, "Escape closed the panel from {from}");
+        assert_eq!(panel.focus.as_deref(), Some(expected));
+        assert!(output.services.is_empty());
+    }
+    state.handle(enabled(PluginEvent::Ui { action: "section".into(), argument: json!({"section":"commit"}) }));
+    for (from, expected) in [("new", "work-files"), ("work-files", "commit"), ("commit", "commit")] {
+        let output = state.handle(enabled(PluginEvent::Ui { action: "escape".into(),
+            argument: json!({"pane":from,"focus":from}) }));
+        let panel = output.surface.unwrap().panel.unwrap();
+        assert!(!panel.closed, "Escape closed the work view from {from}");
+        assert_eq!(panel.focus.as_deref(), Some(expected));
+    }
+}
+
+/// Closing through the declared q binding preserves warm baselines and durable navigation.
+#[test]
+fn quit_binding_retains_detail_and_restores_it_without_refetching_content() {
+    let (mut state, mut saved) = previewed();
+    let visible = state.handle(enabled(PluginEvent::Layout)).surface.unwrap().panel.unwrap();
+    let pane = visible.panes.iter().find(|pane| pane.id == "old").unwrap();
+    let binding = pane.bindings.iter().find(|binding| binding.key == "q").expect("q closes from a diff pane");
+    let closed = state.handle(enabled(PluginEvent::Ui { action: binding.action.clone(),
+        argument: json!({"pane":"old","focus":"old"}) }));
+    assert!(closed.services.is_empty());
+    assert!(closed.surface.unwrap().panel.unwrap().closed);
+    assert!(closed.ui_state.keys().all(|key| key == "git.navigation"));
+    saved.extend(closed.ui_state);
+    let opened = command(&mut state);
+    let panel = opened.surface.unwrap().panel.unwrap();
+    assert!(!panel.closed);
+    assert_eq!(panel.focus.as_deref(), Some("old"));
+    assert!(matches!(state.page, Page::Detail));
+    assert_eq!(state.selected.get("files").map(String::as_str), Some("src/a.rs"));
+    assert_eq!(state.diff.as_ref().unwrap().new.text, "let value = 42;\n");
+    assert_eq!(state.draft, "durable draft");
+    assert!(panel.list_snapshots.values().all(|snapshot| snapshot.retain_rows));
+    for pane in &panel.panes {
+        assert!(pane.bindings.iter().any(|binding| binding.key == "q"), "{} has no close binding", pane.id);
+    }
+    assert_eq!(state.pending.values().last().unwrap().operation["kind"], "check");
+    let (mut cold, loaded) = restored(saved);
+    assert!(loaded.services.is_empty());
+    let panel = command(&mut cold).surface.unwrap().panel.unwrap();
+    assert_eq!(panel.focus.as_deref(), Some("old"));
+    assert!(matches!(cold.page, Page::Detail));
+    assert_eq!(cold.selected.get("files").map(String::as_str), Some("src/a.rs"));
+}
+
+/// A close during asynchronous detail loading must resume that page instead of leaving it empty.
+#[test]
+fn quit_while_detail_loads_retries_that_preview_on_reopen() {
+    let (mut state, _) = previewed();
+    let detail = state.detail.clone().unwrap();
+    let diff = state.diff.clone();
+    state.handle(enabled(PluginEvent::Ui { action: "open-commit".into(),
+        argument: json!({"pane":"history","id":detail.commit.oid}) }));
+    state.handle(enabled(PluginEvent::Ui { action: "close".into(), argument: json!({"focus":"files"}) }));
+    let opened = command(&mut state);
+    let request = &state.pending[&opened.services[0].token].operation;
+    assert_eq!(request["kind"], "commit_preview");
+    assert_eq!(request["commit"], detail.commit.oid);
+    let output = state.handle(enabled(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+        token: opened.services[0].token, value: Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result: Ok(Reply::CommitPreview { detail, diff, diff_error: None }) }).unwrap()})) } }));
+    let panel = output.surface.unwrap().panel.unwrap();
+    assert!(!panel.closed);
+    assert_eq!(panel.focus.as_deref(), Some("files"));
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/a.rs");
 }
 
 #[test]

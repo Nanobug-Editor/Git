@@ -34,7 +34,7 @@ impl State {
                 panes.push(Pane { id: "commit-buttons".into(), title: String::new(), on_focus: None,
                     content: Content::Buttons { items: vec![
                         MenuItem { label: "提交(&C)".into(), action: "commit".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
-                        MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
+                        MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() || self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) },
                     ] }, bindings: vec![] });
                 Layout::PaneWithFooter { id: id.into(), footer: "commit-buttons".into(), rows: 2 }
             } else { leaf(id) };
@@ -43,22 +43,27 @@ impl State {
             let size = if id == self.section { Size::Flex(1) } else { Size::Fixed(4 + 2 + footer_rows) };
             sections.push(LayoutItem { size, node });
         }
-        let right = if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
+        let overlay=self.review.is_some()||self.rewrite.is_some()||self.prompt.is_some()||self.worktree_form.is_some();
+        let right = if self.worktree_form.is_some(){self.worktree_layout(&mut panes)}else if self.rewrite.is_some(){self.rewrite_layout(&mut panes)}else if self.review.is_some(){self.review_layout(&mut panes)}else if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
             Page::History | Page::Detail => self.history_layout(&mut panes),
             Page::Work => self.work_layout(&mut panes),
             Page::Merge => self.merge_layout(&mut panes),
+            Page::Revision => self.revision_layout(&mut panes),
+            Page::Local => self.local_compare_layout(&mut panes),
             _ => {
                 panes.push(label("welcome", "Git", ""));
                 leaf("welcome")
             }
         }};
         // Prime the hidden working tree on data callbacks so entering it never serializes all files.
-        if self.page != Page::Work || self.prompt.is_some() { panes.push(self.work_pane()); }
+        if self.page != Page::Work || overlay { panes.push(self.work_pane()); }
         let mut list_snapshots = self.references.snapshots();
+        if self.page==Page::Local && !overlay && let Some(comparison)=&self.local_compare {list_snapshots.insert("local-files".into(),comparison.snapshot(&self.collapsed));}
+        if self.page==Page::Revision && !overlay && let Some(tree)=&self.revision_tree {list_snapshots.insert("revision-tree".into(),tree.snapshot());}
         if self.work_tree.ready {
             list_snapshots.insert("work-files".into(), self.work_tree.snapshot(&self.collapsed));
         }
-        if self.prompt.is_none() && self.page == Page::Detail && self.detail.is_some() {
+        if !overlay && self.page == Page::Detail && self.detail.is_some() {
             list_snapshots.insert("files".into(), ListSnapshot {
                 revision: self.files_revision,
                 retain_rows: self.published_files_revision == Some(self.files_revision),
@@ -66,13 +71,20 @@ impl State {
                 ..Default::default()
             });
         }
-        if self.prompt.is_none() && matches!(self.page, Page::History | Page::Detail) && self.history_publish_ready && !self.history.is_empty() {
+        if !overlay && matches!(self.page, Page::History | Page::Detail) && self.history_publish_ready && !self.history.is_empty() {
             list_snapshots.insert("history".into(), ListSnapshot { revision: self.history_revision,
                 retain_rows: self.published_history_revision == Some(self.history_revision),
                 append_from: self.history_append.filter(|(revision, _)| self.published_history_revision == Some(*revision)).map(|(revision, _)| revision),
                 ..Default::default() });
         }
+        // Pane bindings run outside text entry; every Git window can dismiss without navigating back.
+        for pane in &mut panes {
+            pane.bindings.push(KeyBinding { key: "q".into(), action: "close".into(), argument: Value::Null });
+        }
         Panel {
+            context_menu: self.context_menu.clone(),
+            selection_groups: panes.iter().filter(|pane|matches!(pane.id.as_str(),"history"|"history-summary"|"history-next"))
+                .map(|pane|(pane.id.clone(),"history".into())).collect(),
             row_overlays: BTreeMap::new(),
             row_appends: BTreeMap::new(),
             id: "git".into(), revision: self.revision, closed: !self.opened,
@@ -82,7 +94,7 @@ impl State {
             retained_selections: ["tags", "local", "remote"].contains(&self.section.as_str())
                 .then(|| self.section.clone()).into_iter()
                 // Keep the preview's source row visible without retaining its cursor or border focus.
-                .chain(if self.prompt.is_none() { match self.page {
+                .chain(if !overlay { match self.page {
                     Page::Detail => Some("files".into()),
                     Page::Work => Some("work-files".into()),
                     _ => None,
@@ -94,12 +106,18 @@ impl State {
                     _ => "返回: Esc | 进入文件: Enter | 插入: i | 切换窗口: Tab | 区域: 1/2/3/4",
                 }.into() }
                     else { format!("返回: Esc | 移动: j/k | 进入: Enter/l | 菜单: m | 切换窗口: Tab | 区域: 1/2/3/4{}", if self.page == Page::History && self.history_more { " | 更多历史: L" } else { "" }) };
-                if self.diff.is_some() && matches!(self.page, Page::Detail | Page::Work) {
+                if self.diff.is_some() && matches!(self.page, Page::Detail | Page::Work | Page::Local) {
                     hints.push_str(&format!(" | 折叠未更改: {}", comparison_folding().key));
                 }
+                hints.push_str(" | 关闭: q");
+                if self.diff.as_ref().is_some_and(|diff|self.diff_binding(diff).is_some()){hints.push_str(" | 追加当前块: Alt+a");}
                 hints
             },
-            menu: self.menu.clone(), on_escape: Some("escape".into()),
+            menu: self.menu.clone().map(|mut menu| {
+                menu.items.push(MenuItem { label: "关闭 Git(&Q)".into(), action: "close".into(), argument: Value::Null, disabled: false });
+                menu
+            }), on_escape: Some("escape".into()),
+            metadata_actions: vec!["close".into(), "collapse-commit".into(), "menu".into()],
             notice: self.notice.clone(),
             svg_icons: BTreeMap::from([
                 ("tag".into(), include_str!("../../assets/icons/tag.svg").replace("currentColor", "#e7bd6f")),
@@ -107,8 +125,8 @@ impl State {
             ]),
             list_snapshots,
             open_file: self.open_file.clone(),
-            action_locks: if self.prompt.is_none() && self.page == Page::Merge && self.merge_file.is_some() { BTreeMap::from([("merge-apply".into(), vec!["merge-result".into()]), ("merge-save-close".into(), vec!["merge-result".into()])]) } else { BTreeMap::new() },
-            locked_panes: if self.prompt.is_none() && self.page == Page::Merge && self.merge_file.is_some() && self.pending.values().any(|pending| pending.operation.get("kind").and_then(Value::as_str) == Some("save_merge_file")) { vec!["merge-result".into()] } else { vec![] },
+            action_locks: if !overlay && self.page == Page::Merge && self.merge_file.is_some() { BTreeMap::from([("merge-apply".into(), vec!["merge-result".into()]), ("merge-save-close".into(), vec!["merge-result".into()])]) } else { BTreeMap::new() },
+            locked_panes: if !overlay && self.page == Page::Merge && self.merge_file.is_some() && self.pending.values().any(|pending| pending.operation.get("kind").and_then(Value::as_str) == Some("save_merge_file")) { vec!["merge-result".into()] } else { vec![] },
         }
     }
 
@@ -161,7 +179,12 @@ impl State {
         };
         let title = self.history_switch.as_ref().filter(|reference| !reference.is_empty())
             .map(|reference| format!("提交历史 · {reference}"));
-        frame(title.as_deref().unwrap_or("提交历史"), content)
+        if let Some(range)=&self.range {
+            panes.push(Pane {id:"range-actions".into(),title:String::new(),on_focus:None,bindings:vec![],content:Content::Buttons{items:vec![
+                MenuItem{label:"交换方向(&S)".into(),action:"range-swap".into(),argument:Value::Null,disabled:range.returning || range.base.is_empty()},
+                MenuItem{label:"返回(&B)".into(),action:"range-return".into(),argument:Value::Null,disabled:range.returning}]}});
+            frame(&if range.base.is_empty(){format!("修订导航 · {}",range.tip_label)}else{format!("{} 相对 {} 的提交",range.tip_label,range.base_label)},split(Axis::Vertical,vec![(Size::Fixed(3),leaf("range-actions")),(Size::Flex(1),content)]))
+        }else{frame(title.as_deref().unwrap_or("提交历史"), content)}
     }
 
     /// Publish the complete composition before data arrives, then fill its stable pane identities.
@@ -217,25 +240,34 @@ impl State {
     /// Delegate both native layout and view-only projections to the editor's public comparison builder.
     pub(super) fn diff_panes(&self, panes: &mut Vec<Pane>) -> Layout {
         let source = |id: &str, title: &str, new: bool| {
+            let version=self.diff.as_ref().map(|diff|if new {&diff.new}else{&diff.old});
+            let path=self.diff.as_ref().map_or("",|diff|diff.path.as_str());
+            let title=super::media::title(title,version,path);
             let document = if let Some(diff) = &self.diff {
-                let identity = format!("{id}:{}:{}:{}", serde_json::to_string(&diff.source).unwrap_or_default(), diff.path, diff.version);
+                let binding=if new {self.diff_binding(diff)}else{None};
+                let identity = if new && matches!(diff.source,DiffSource::Unstaged|DiffSource::Local{..}) {format!("shared:{}",diff.path)}else{format!("{id}:{}:{}:{}", serde_json::to_string(&diff.source).unwrap_or_default(), diff.path, diff.version)};
                 let retain = self.published_documents.get(id).is_some_and(|(previous, revision)| previous == &identity && *revision == 0);
-                TextDocument { id: identity, revision: 0, retain_content: retain,
-                    text: if retain { String::new() } else if new { diff.new.text.clone() } else { diff.old.text.clone() },
-                    read_only: true, path: Some(diff.path.clone()), ..Default::default() }
+                let image=if retain {None}else{super::media::image(if new {&diff.new}else{&diff.old},&diff.path)};
+                TextDocument { id: identity, revision: 0, retain_content: retain && binding.is_none(),binding,
+                    text: if retain || binding.is_some() || image.is_some() { String::new() } else if new { diff.new.text.clone() } else { diff.old.text.clone() },image,
+                    read_only: binding.is_none(), path: Some(diff.path.clone()), ..Default::default() }
             } else { TextDocument { id: format!("empty-{id}"), read_only: true, ..Default::default() } };
             let mut pane = ComparisonPane::new(id, title, document);
             pane.bindings = self.bindings(id);
             pane
         };
         comparison::two_way(source("new", "当前内容", true), source("old", "对比内容", false),
-            self.diff.as_ref().map_or(&[], |diff| diff.rows.as_slice()), "diff")
+            self.diff.as_ref().map_or(&[], |diff| if super::media::image_path(&diff.path){&[]}else{diff.rows.as_slice()}), "diff")
             .with_unchanged_folding(&comparison_folding().key, comparison_folding().context).append_to(panes)
     }
     /// The host runs pane bindings only outside text entry, preserving Enter for draft newlines.
     fn bindings(&self, pane: &str) -> Vec<KeyBinding> {
         if ["new", "old", "message"].contains(&pane) {
-            return vec![KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null }];
+            let mut bindings=vec![KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null }];
+            if pane!="message" && self.diff.as_ref().is_some_and(|diff|self.diff_binding(diff).is_some()) {
+                bindings.push(KeyBinding{key:"Alt+a".into(),action:"@comparison-append".into(),argument:Value::Null});
+            }
+            return bindings;
         }
         let mut bindings = ["tags", "local", "remote", "commit"].iter().enumerate().map(|(index, section)| KeyBinding { key: (index + 1).to_string(), action: "section".into(), argument: json!({"section":section}) }).collect::<Vec<_>>();
         if pane == "commit" {
@@ -243,6 +275,7 @@ impl State {
             return bindings;
         }
         bindings.push(KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null });
+        bindings.push(KeyBinding { key: "ContextMenu".into(), action: "menu".into(), argument: Value::Null });
         bindings.push(KeyBinding { key: "r".into(), action: "refresh".into(), argument: Value::Null });
         if pane == "history" {
             bindings.push(KeyBinding { key: "L".into(), action: "more-history".into(), argument: Value::Null });
@@ -250,8 +283,14 @@ impl State {
         if matches!(pane, "history" | "history-next") {
             bindings.push(KeyBinding { key: "DoubleClick".into(), action: "open-commit".into(), argument: Value::Null });
         }
+        if pane == "history-summary" {
+            bindings.push(KeyBinding { key: "DoubleClick".into(), action: "collapse-commit".into(), argument: Value::Null });
+        }
         if matches!(pane, "tags" | "local" | "remote") {
             bindings.push(KeyBinding { key: "DoubleClick".into(), action: "enter-reference".into(), argument: Value::Null });
+        }
+        if matches!(pane, "files" | "work-files") {
+            bindings.push(KeyBinding { key: "DoubleClick".into(), action: if pane == "files" { "open-file" } else { "open-working-file" }.into(), argument: Value::Null });
         }
         if pane == "work-files" {
             bindings.push(KeyBinding { key: "s".into(), action: "check-file".into(), argument: Value::Null });
@@ -273,6 +312,9 @@ impl State {
     fn work_pane(&self) -> Pane {
         let rows = if !self.work_tree.ready || self.work_tree.published == Some(self.work_tree.revision) { vec![] } else { self.work_tree.all.clone() };
         let mut pane = list("work-files", "待提交改动", rows, None, "open-working-file", self.bindings("work-files"));
+        if let Some(snapshot)=&self.snapshot && let Some(active)=snapshot.change_sets.iter().find(|set|Some(&set.id)==snapshot.active_change_set.as_ref()){
+            pane.title=format!("待提交改动 · {}",active.name);
+        }
         if let Content::List { selected, .. } = &mut pane.content {
             *selected = self.selected.get("work-files").filter(|id| self.work_tree.ready && self.work_tree.indices.contains_key(*id)).cloned();
         }

@@ -3,6 +3,45 @@
 use nanobug_git_plugin::protocol::{Reply, Response};
 use serde_json::json;
 
+/// Complete pending-file snapshots use the data envelope, including initial browse and refresh.
+#[test]
+fn large_working_snapshot_uses_the_bounded_data_envelope() {
+    use nanobug_git_plugin::protocol::{DiffSource, PendingFile, Snapshot, MAX_CONTROL_BYTES, MAX_DIFF_REPLY_BYTES};
+    let snapshot = Snapshot { change_sets:vec![],active_change_set:None,root: "fixture".into(), common_dir: String::new(), head: None, branch: None, references: vec![],
+        files: (0..3000).map(|index| PendingFile { path: format!(".codex/work/src/grid/windows/file-{index}.rs"),
+            status: "A".into(), source: DiffSource::Unstaged, version: "a".repeat(64) }).collect(),
+        remotes: vec![], remote_urls:Default::default(), upstream: None, merge: None };
+    for reply in [Reply::Snapshot { snapshot: snapshot.clone() },
+        Reply::Browse { snapshot, reference: None, commits: Some(vec![]), more: false, history_error: None }] {
+        let response = Response { result: Ok(reply) };
+        assert!(serde_json::to_vec(&response).unwrap().len() > MAX_CONTROL_BYTES);
+        let bytes = response.encode_bounded().unwrap();
+        assert!(bytes.len() <= MAX_DIFF_REPLY_BYTES);
+        let decoded: Response = serde_json::from_slice(&bytes).unwrap();
+        let files = match decoded.result.unwrap() {
+            Reply::Snapshot { snapshot } | Reply::Browse { snapshot, .. } => snapshot.files,
+            _ => panic!("complete snapshot expected"),
+        };
+        assert_eq!(files.len(), 3000);
+    }
+}
+
+/// Beyond the hard data cap, a completed write must still report its actual commit identity.
+#[test]
+fn oversized_snapshot_preserves_successful_write_identity() {
+    use nanobug_git_plugin::protocol::{DiffSource, PendingFile, Snapshot, MAX_DIFF_REPLY_BYTES};
+    let snapshot = Snapshot { change_sets:vec![],active_change_set:None,root: "fixture".into(), common_dir: String::new(), head: None, branch: None, references: vec![],
+        files: vec![PendingFile { path: "x".repeat(MAX_DIFF_REPLY_BYTES), status:"A".into(),
+            source: DiffSource::Unstaged, version: "v".into() }], remotes:vec![], remote_urls:Default::default(), upstream:None, merge:None };
+    let response = Response { result: Ok(Reply::Updated { snapshot, message:"committed".into(),
+        commit:Some("a".repeat(40)), rewritten:Default::default(), recovery_required:false }) };
+    let bytes = response.encode_bounded().unwrap();
+    assert!(bytes.len() < MAX_DIFF_REPLY_BYTES);
+    let response: Response = serde_json::from_slice(&bytes).unwrap();
+    assert!(matches!(response.result, Ok(Reply::Completed { commit:Some(commit), refresh_error, recovery_required:false, .. })
+        if commit == "a".repeat(40) && !refresh_error.is_empty()));
+}
+
 /// Missing legacy flags default to false; an explicit null or wrong type is a malformed result.
 #[test]
 fn updated_result_preserves_recovery_flag_validation() {
@@ -121,8 +160,8 @@ fn bundled_preview_transport_round_trips_compact_rows_and_preserves_detail_on_ov
         parent: 0, files: vec![ChangedFile { path: "first.rs".into(), status: "A".into() }] };
     let text = "line\n".repeat(20_000);
     let mut diff = FileDiff { path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
-        old: TextVersion { text: text.clone(), exists: true, mode: "100644".into() },
-        new: TextVersion { text, exists: true, mode: "100644".into() }, version: "v".into(),
+        old: TextVersion { binary: None, text: text.clone(), exists: true, mode: "100644".into() },
+        new: TextVersion { binary: None, text, exists: true, mode: "100644".into() }, version: "v".into(),
         rows: (0..20_000).map(|line| DiffRow { new: Some(line), old: Some(line), kind: nanobug_git_plugin::protocol::ChangeKind::Equal, change: None }).collect(), changes: vec![] };
     let response = Response { result: Ok(Reply::CommitPreview { detail: detail.clone(), diff: Some(diff.clone()), diff_error: None }) };
     let bytes = response.encode_bounded().unwrap();

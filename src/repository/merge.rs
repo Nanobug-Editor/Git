@@ -19,6 +19,7 @@ pub(super) fn dispatch(git: &Git, operation: Operation) -> Result<Reply, Failure
         Operation::MergeFile { path } => Ok(Reply::MergeFile {
             file: read(git, &path)?,
         }),
+        Operation::ResolveMergeFile{path,version,side}=>resolve_file(git,&path,&version,side),
         Operation::TransformMerge {
             path,
             version,
@@ -34,16 +35,28 @@ pub(super) fn dispatch(git: &Git, operation: Operation) -> Result<Reply, Failure
         } => save(git, &path, &version, &result, advance),
         Operation::FinishMerge => finish(git),
         Operation::AbortMerge => {
+            if owner(git).is_none(){return Err(failure("此合并不是当前插件操作，未中止外部操作"));}
             git.run(&["merge", "--abort"], &[], None)?;
             remove_owner(git)?;
+            if let Some(reply)=super::preservation::after_operation(git)?{return Ok(reply);}
             updated(git, "已中止合并", None)
         }
         _ => Err(failure("不是合并操作")),
     }
 }
 
+/// Actual Git metadata, rather than an open panel, owns the operation lifecycle.
+pub(super) fn in_progress(git:&Git)->bool{
+    git_path(git,"MERGE_HEAD").is_ok_and(|path|path.exists())
+        ||super::workflow::running(git).is_some()
+}
+
 /// Preserve externally initiated conflicts without treating them as plugin-owned merges.
 pub(super) fn state(git: &Git, conflicts: Vec<String>) -> Result<Option<MergeState>, Failure> {
+    if let Some(kind)=super::workflow::running(git){
+        let owner=super::workflow::owned(git);
+        return Ok(Some(MergeState{conflicts,plugin_started:owner.is_some(),source:owner.map(|record|record.source),operation:kind.into(),stopped:super::workflow::replay_stop(git)}));
+    }
     let owner = owner(git);
     Ok(
         (!conflicts.is_empty() || git.text(&["rev-parse", "--verify", "MERGE_HEAD"]).is_ok())
@@ -51,6 +64,8 @@ pub(super) fn state(git: &Git, conflicts: Vec<String>) -> Result<Option<MergeSta
                 conflicts,
                 plugin_started: owner.is_some(),
                 source: owner.map(|value| value.source),
+                operation:"merge".into(),
+                stopped:None,
             }),
     )
 }
@@ -85,16 +100,10 @@ fn remove_owner(git: &Git) -> Result<(), Failure> {
     }
 }
 
-/// Start from a clean index/worktree so accepting a merge cannot include unrelated user changes.
+/// Let Git identify the exact overwritten paths; unrelated working edits may remain in place.
 fn start(git: &Git, reference: &str, expected_head: &str) -> Result<Reply, Failure> {
     if git.commit("HEAD")? != expected_head {
         return Err(failure("当前分支已变化，请刷新后重新合并"));
-    }
-    if !git
-        .text(&["status", "--porcelain=v1", "--untracked-files=no"])?
-        .is_empty()
-    {
-        return Err(failure("请先处理当前已暂存和未暂存改动，再开始分支合并"));
     }
     if git.text(&["rev-parse", "--verify", "MERGE_HEAD"]).is_ok() {
         return Err(failure("已有未完成的合并"));
@@ -125,7 +134,13 @@ fn start(git: &Git, reference: &str, expected_head: &str) -> Result<Reply, Failu
         return updated(git, "合并存在冲突，请逐文件解决", None);
     }
     remove_owner(git)?;
-    result?;
+    if let Err(error)=result {
+        if error.stderr.contains("would be overwritten")||error.stderr.contains("Your local changes") {
+            let paths=error.stderr.lines().filter_map(|line|line.strip_prefix('\t')).map(str::to_owned).collect();
+            return Ok(Reply::Blocked{operation:Box::new(Operation::StartMerge{reference:reference.into(),expected_head:expected_head.into()}),paths,untracked:error.stderr.contains("untracked"),force_allowed:false});
+        }
+        return Err(error);
+    }
     updated(
         git,
         "分支合并完成",
@@ -150,6 +165,19 @@ fn stage(git: &Git, path: &str, number: usize) -> Result<TextVersion, Failure> {
         }
     }
     Ok(diff::absent())
+}
+
+/// Let Git materialize the selected index entry, preserving modes and non-text bytes.
+fn resolve_file(git:&Git,path:&str,version:&str,side:u8)->Result<Reply,Failure>{
+    if !matches!(side,2|3){return Err(failure("只能选择当前或合入文件"));}
+    pending::check(git,path,version)?;
+    let file=read(git,path)?;
+    let source=if side==2 {&file.current}else{&file.incoming};
+    if source.exists {
+        git.run(&["checkout",if side==2{"--ours"}else{"--theirs"},"--",path],&[],None)?;
+        git.run(&["add","--",path],&[],None)?;
+    }else{git.run(&["rm","--force","--",path],&[],None)?;}
+    updated(git,"已应用完整文件版本；Git 操作尚未继续",None)
 }
 
 /// Sources stay immutable while the middle result reflects saved working content.
@@ -202,6 +230,9 @@ fn save(
 ) -> Result<Reply, Failure> {
     pending::check(git, path, version)?;
     let file = read(git, path)?;
+    if file.current.binary.is_some()||file.incoming.binary.is_some()||file.current.mode=="120000"||file.incoming.mode=="120000"{
+        return Err(failure("二进制或链接冲突必须选择完整文件版本，不能保存为空文本"));
+    }
     let resolved = blocks(result).is_ok_and(|blocks| blocks.is_empty());
     if advance && !resolved {
         return Err(failure("请先解决当前文件的冲突，再应用并进入下一文件"));
@@ -299,5 +330,6 @@ fn finish(git: &Git) -> Result<Reply, Failure> {
             push_error: None,
         });
     }
+    if let Some(reply)=super::preservation::after_operation(git)?{return Ok(reply);}
     updated(git, "合并已完成；推送需单独执行", Some(commit))
 }

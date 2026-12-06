@@ -32,7 +32,8 @@ impl Preview {
 
 /// Any mutation holds the interaction against a second command until its outcome is known.
 pub(super) fn is_write(operation: &Value) -> bool {
-    !matches!(operation.get("kind").and_then(Value::as_str), Some("probe" | "snapshot" | "work_preview" | "check" | "browse" | "refresh" | "history" | "history_delta" | "history_detail" | "history_preview" | "commit_detail" | "commit_preview" | "diff" | "merge_file"))
+    if matches!(operation["kind"].as_str(),Some("menu_eligibility"|"file_plan"|"bind_document"|"compare_local"|"export_patch"|"preservations"|"push_review"|"reset_review"|"replay_review"|"prepare_rewrite"|"prepare_fixup"|"prepare_worktree"|"workspace_choose"|"workspace_open")){return false;}
+    !matches!(operation.get("kind").and_then(Value::as_str), Some("probe" | "snapshot" | "work_preview" | "check" | "browse" | "refresh" | "history" | "history_delta" | "history_detail" | "history_preview" | "commit_detail" | "commit_preview" | "diff" | "merge_file" | "revision_tree" | "revision_blob" | "related"))
 }
 
 #[cfg(test)]
@@ -45,8 +46,8 @@ mod tests {
         let mut state = State::default();
         let version = "v".to_string();
         state.diff = Some(FileDiff { path:"file".into(), source:DiffSource::Unstaged,
-            new:TextVersion { text:"0\n1\n2\n3\n4\n5\n".into(), exists:true, mode:"100644".into() },
-            old:TextVersion { text:String::new(), exists:false, mode:"100644".into() },
+            new:TextVersion { binary: None, text:"0\n1\n2\n3\n4\n5\n".into(), exists:true, mode:"100644".into() },
+            old:TextVersion { binary: None, text:String::new(), exists:false, mode:"100644".into() },
             version:version.clone(), rows:vec![], changes:(0..6).map(|id| Change { id, old_start:0, old_end:0,
                 new_start:id, new_end:id + 1, kind:ChangeKind::Addition }).collect() });
         state.selections.insert("unstaged:file".into(), Selection { path:"file".into(), source:DiffSource::Unstaged,
@@ -262,6 +263,14 @@ impl State {
             }
             "commit" | "commit-push" => {
                 if self.selections.is_empty() || self.draft.trim().is_empty() { self.message = "请填写提交说明并明确勾选文件或改动行。".into(); return None; }
+                if let Some(merge)=self.snapshot.as_ref().and_then(|snapshot|snapshot.merge.as_ref()) {
+                    if action=="commit-push" {self.message="请先完成当前 Git 操作，再推送。".into();return None;}
+                    if merge.plugin_started && matches!(merge.operation.as_str(),"cherry-pick"|"revert")
+                        && let Some(stopped)=&merge.stopped {
+                        return Some(json!({"kind":"commit_replay","stopped":stopped,"message":self.draft,"selections":self.selections.values().collect::<Vec<_>>(),"expected_head":self.snapshot.as_ref().and_then(|snapshot|snapshot.head.clone())}));
+                    }
+                    self.message="请通过当前操作的继续流程确认提交。".into();return None;
+                }
                 if action == "commit-push" && self.snapshot.as_ref().is_none_or(|snapshot| snapshot.upstream.is_none()) {
                     self.choose_remote("commit-push");
                     return None;
@@ -301,6 +310,6 @@ impl State {
         }
         let disabled = self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty();
         menu.items.push(MenuItem { label: "提交".into(), action: "commit".into(), argument: Value::Null, disabled });
-        menu.items.push(MenuItem { label: "提交并推送".into(), action: "commit-push".into(), argument: Value::Null, disabled });
+        menu.items.push(MenuItem { label: "提交并推送".into(), action: "commit-push".into(), argument: Value::Null, disabled:disabled || self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) });
     }
 }

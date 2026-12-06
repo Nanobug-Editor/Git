@@ -12,6 +12,7 @@ mod pagination;
 mod working;
 mod publication;
 mod file_changes;
+mod menus;
 
 fn input(event: PluginEvent, draft: &str) -> Input {
     serde_json::from_value(json!({"event":event,"document":null,"settings":{"git-path":"C:/Git/git.exe"},"draft":draft})).unwrap()
@@ -55,8 +56,8 @@ fn deliver(state: &mut State, operation: &Value, reply: Reply, revision: Option<
 }
 
 fn snapshot() -> Snapshot {
-    Snapshot { root: "C:/repos/project".into(), head: Some("a".repeat(40)), branch: Some("main".into()),
-        references: vec![], files: vec![], remotes: vec![], upstream: None, merge: None }
+    Snapshot { root: "C:/repos/project".into(), common_dir: "C:/repos/project/.git".into(), head: Some("a".repeat(40)), branch: Some("main".into()),
+        references: vec![], files: vec![], remotes: vec![], remote_urls: BTreeMap::new(), upstream: None, merge: None,change_sets:vec![],active_change_set:None }
 }
 
 /// Status refreshes only change the draft's display hint, including staged and untracked files.
@@ -140,8 +141,8 @@ fn feedback_uses_revisioned_notices_without_content_status_rows() {
 fn diff_content_references_are_small_and_reset_when_panes_disappear() {
     let mut state = State { opened: true, page: Page::Work, ..State::default() };
     state.diff = Some(FileDiff { path: "large.rs".into(), source: DiffSource::Unstaged,
-        old: TextVersion { text: "let before = 1;\n".repeat(20_000), exists: true, mode: "100644".into() },
-        new: TextVersion { text: "let after = 2;\n".repeat(20_000), exists: true, mode: "100644".into() },
+        old: TextVersion { binary: None, text: "let before = 1;\n".repeat(20_000), exists: true, mode: "100644".into() },
+        new: TextVersion { binary: None, text: "let after = 2;\n".repeat(20_000), exists: true, mode: "100644".into() },
         version: "v1".into(), rows: vec![], changes: vec![] });
     let event = || input(PluginEvent::Ui { action: "select".into(), argument: json!({"pane":"work-files","id":"unstaged:large.rs"}) }, "");
     let first = state.handle(event());
@@ -161,7 +162,7 @@ fn diff_content_references_are_small_and_reset_when_panes_disappear() {
 }
 
 fn merge_file() -> MergeFile {
-    let text = TextVersion { text: "original\n".into(), exists: true, mode: "100644".into() };
+    let text = TextVersion { binary: None, text: "original\n".into(), exists: true, mode: "100644".into() };
     MergeFile { path: "file.txt".into(), version: "version".into(), current: text.clone(), base: text.clone(), incoming: text,
         result: "edited\n".into(), blocks: vec![], marker_error: None }
 }
@@ -179,6 +180,23 @@ fn completed_commit_clears_only_submitted_draft_and_blocks_recovery_writes() {
     let output = state.handle(input(PluginEvent::Ui { action:"merge-finish".into(), argument:json!({}) }, "newer draft"));
     assert!(output.services.is_empty(), "a known partially published index cannot accept more writes");
     assert!(state.message.contains("恢复"));
+}
+
+/// Temporary forms must not reference selections or action locks in hidden underlying panes.
+#[test]
+fn operation_forms_validate_above_detail_and_merge_pages() {
+    for page in [Page::Detail, Page::Merge, Page::Work] {
+        let mut state = State { opened: true, page, merge_file: Some(merge_file()), ..State::default() };
+        state.review = Some(Review { title: "Review".into(), lines: vec!["fixed target".into()], operation: json!({"kind":"merge"}) });
+        state.panel().validate().unwrap();
+        state.review = None;
+        state.worktree_form = Some(json!({"name":"copy","parent":"C:/test","branch":"topic","create":true}));
+        state.panel().validate().unwrap();
+        state.worktree_form = None;
+        state.rewrite = Some(rewrite::Editor::new(RewritePlan { head: "a".repeat(40), branch:"topic".into(), base:None,
+            entries:vec![RewriteEntry { oid:"a".repeat(40), action:"pick".into(), message:"root".into() }] }, None));
+        state.panel().validate().unwrap();
+    }
 }
 
 #[test]
@@ -204,8 +222,8 @@ fn prompt_and_merge_lock_declarations_always_match_visible_editors() {
 fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
     let mut state = State::default();
     let diff = FileDiff { path:"sub/file.txt".into(), source:DiffSource::Unstaged,
-        new:TextVersion { text:"fresh\n".into(), exists:true, mode:"100644".into() },
-        old:TextVersion { text:"base\n".into(), exists:true, mode:"100644".into() }, version:"v2".into(), rows:vec![], changes:vec![] };
+        new:TextVersion { binary: None, text:"fresh\n".into(), exists:true, mode:"100644".into() },
+        old:TextVersion { binary: None, text:"base\n".into(), exists:true, mode:"100644".into() }, version:"v2".into(), rows:vec![], changes:vec![] };
     deliver(&mut state, &json!({"kind":"refresh"}), Reply::Refreshed { snapshot:snapshot(), diff:Some(diff), diff_error:None }, None);
     assert_eq!(state.diff.as_ref().unwrap().new.text, "fresh\n");
     let mut panes = vec![];
@@ -227,8 +245,8 @@ fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
 fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
     let mut state = State { opened:true, page:Page::Detail, ..State::default() };
     state.diff = Some(FileDiff { path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
-        new:TextVersion { text:"new".into(), exists:true, mode:"100644".into() },
-        old:TextVersion { text:"old".into(), exists:true, mode:"100644".into() }, version:"v".into(), rows:vec![], changes:vec![] });
+        new:TextVersion { binary: None, text:"new".into(), exists:true, mode:"100644".into() },
+        old:TextVersion { binary: None, text:"old".into(), exists:true, mode:"100644".into() }, version:"v".into(), rows:vec![], changes:vec![] });
     let detail = CommitDetail { commit:Commit { oid:"merge".into(), subject:"Merged".into(), message:"Merged".into(), author:"User".into(), time:"now".into(), references:"".into(), parents:vec!["first-parent".into(),"second-parent".into()] }, parent:1, files:vec![ChangedFile { path:"file.txt".into(), status:"M".into() }] };
     state.detail = Some(detail.clone());
     state.menu = Some(Menu { title:"Parents".into(), items:vec![], on_close:None });

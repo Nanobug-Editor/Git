@@ -5,6 +5,16 @@ mod delta;
 pub(super) use delta::switch;
 use crate::protocol::{ChangedFile, Commit, CommitDetail, Failure, Reply};
 
+/// One streaming traversal finds immediate children even outside the loaded history pages.
+pub(super) fn related(git:&Git,commit:&str,children:bool)->Result<Reply,Failure>{
+    let oid=git.commit(commit)?;
+    let targets=if children {
+        let lines=git.matching_lines(&["rev-list","--all","--children"],format!("{oid} "))?;
+        lines.split_whitespace().skip(1).map(str::to_owned).collect()
+    }else {git.text(&["log","-1","--format=%P","--end-of-options",&oid,"--"] )?.split_whitespace().map(str::to_owned).collect()};
+    Ok(Reply::Related{targets})
+}
+
 /// Return a topological page of `reference` after `skip`, checking one row beyond `limit`.
 /// Reuse an immutable reference when appending pages so branch advances cannot shift the offsets.
 pub(super) fn history(
@@ -169,6 +179,13 @@ pub(super) fn pair(
 
 /// Keep `log`'s range/exclusion syntax from broadening a single-reference request.
 fn single_revision(reference: &str) -> Result<String, Failure> {
+    if let Some(range)=reference.strip_prefix("range:") {
+        let (base,tip)=range.split_once(':').ok_or_else(||failure("无效的提交范围"))?;
+        if [base,tip].iter().all(|id|matches!(id.len(),40|64)&&id.bytes().all(|byte|byte.is_ascii_hexdigit())) {
+            return Ok(format!("{base}..{tip}"));
+        }
+        return Err(failure("比较范围必须固定为完整提交哈希"));
+    }
     if reference.starts_with('^') || reference.contains("..") {
         return Err(failure("历史来源必须是单个提交或分支"));
     }

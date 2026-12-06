@@ -188,6 +188,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "nanobug-change-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "nanobug-comparison"
 version = "0.1.0"
 dependencies = [
@@ -199,9 +210,10 @@ dependencies = [
 
 [[package]]
 name = "nanobug-git-plugin"
-version = "0.1.37"
+version = "0.1.43"
 dependencies = [
  "anyhow",
+ "nanobug-change-store",
  "nanobug-comparison",
  "nanobug-plugin-sdk",
  "serde",

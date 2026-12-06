@@ -317,8 +317,8 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
         files: vec![ChangedFile { path: "large.rs".into(), status: "M".into() }] });
     state.diff = Some(FileDiff { path: "large.rs".into(),
         source: DiffSource::History { commit: state.history[0].oid.clone(), parent: 0 },
-        new: TextVersion { text: "new contents\n".repeat(50_000), exists: true, mode: "100644".into() },
-        old: TextVersion { text: "old contents\n".repeat(50_000), exists: true, mode: "100644".into() },
+        new: TextVersion { binary: None, text: "new contents\n".repeat(50_000), exists: true, mode: "100644".into() },
+        old: TextVersion { binary: None, text: "old contents\n".repeat(50_000), exists: true, mode: "100644".into() },
         version: "large".into(),
         rows: (0..50_000).map(|index| DiffRow { new: Some(index), old: Some(index), kind: ChangeKind::Modification, change: Some(index) }).collect(),
         changes: (0..50_000).map(|index| Change { id: index, old_start: index, old_end: index + 1,

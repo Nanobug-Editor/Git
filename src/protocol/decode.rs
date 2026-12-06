@@ -6,6 +6,22 @@ use serde::{Deserializer, de::Error};
 /// All reply kinds share field types; decode each payload once regardless of JSON field order.
 #[derive(Deserialize)]
 struct Fields {
+    /// Per-command reasons published by a readonly, fixed-target menu applicability query.
+    disabled:Option<std::collections::BTreeMap<String,String>>,
+    plan:Option<RewritePlan>,
+    choices:Option<Vec<OperationChoice>>,
+    draft:Option<String>,
+    title:Option<String>,lines:Option<Vec<String>>,
+    operation:Option<Box<Operation>>,paths:Option<Vec<String>>,untracked:Option<bool>,force_allowed:Option<bool>,
+    records:Option<Vec<Preservation>>,
+    binary:Option<Vec<u8>>,
+    file_operation:Option<nanobug_plugin_sdk::FileOperation>,
+    files:Option<Vec<ChangedFile>>,
+    revision:Option<String>,
+    tree_entries:Option<Vec<TreeEntry>>,
+    mode:Option<String>,
+    text:Option<String>,
+    targets:Option<Vec<String>>,
     /// Discriminator selecting the result after its payload fields have been read.
     kind: String,
     /// Fingerprint of the metadata inspected by a passive cache check.
@@ -32,6 +48,8 @@ struct Fields {
     message: Option<String>,
     /// Created commit, absent when no commit was made.
     commit: Option<String>,
+    /// Old-to-new identities accompany successful reviewed linear rewrites.
+    rewritten: Option<std::collections::BTreeMap<String, String>>,
     /// Refresh failure following an already completed write.
     refresh_error: Option<String>,
     /// Whether writes must wait for explicit recovery.
@@ -64,6 +82,20 @@ impl<'de> Deserialize<'de> for Reply {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = Fields::deserialize(deserializer)?;
         Ok(match fields.kind.as_str() {
+            "menu_eligibility"=>Self::MenuEligibility{disabled:required(fields.disabled,"disabled")?},
+            "worktree_created"=>Self::WorktreeCreated{path:required(fields.path,"path")?,message:required(fields.message,"message")?},
+            "rewrite_plan"=>Self::RewritePlan{plan:required(fields.plan,"plan")?},
+            "choices"=>Self::Choices{title:required(fields.title,"title")?,choices:required(fields.choices,"choices")?},
+            "local_changes"=>Self::LocalChanges{snapshot:required(fields.snapshot,"snapshot")?,draft:required(fields.draft,"draft")?},
+            "review"=>Self::Review{title:required(fields.title,"title")?,lines:required(fields.lines,"lines")?,operation:required(fields.operation,"operation")?},
+            "blocked"=>Self::Blocked{operation:required(fields.operation,"operation")?,paths:required(fields.paths,"paths")?,untracked:required(fields.untracked,"untracked")?,force_allowed:required(fields.force_allowed,"force_allowed")?},
+            "preservations"=>Self::Preservations{records:required(fields.records,"records")?},
+            "file_plan"=>Self::FilePlan{file_operation:required(fields.file_operation,"file_operation")?},
+            "local_files" => Self::LocalFiles{revision:required(fields.revision,"revision")?,files:required(fields.files,"files")?},
+            "patch" => Self::Patch{text:required(fields.text,"text")?},
+            "related" => Self::Related{targets:required(fields.targets,"targets")?},
+            "revision_tree" => Self::RevisionTree{revision:required(fields.revision,"revision")?,path:required(fields.path,"path")?,entries:required(fields.tree_entries,"tree_entries")?,more:required(fields.more,"more")?},
+            "revision_blob" => Self::RevisionBlob{revision:required(fields.revision,"revision")?,path:required(fields.path,"path")?,mode:required(fields.mode,"mode")?,text:required(fields.text,"text")?,binary:fields.binary},
             "checked" => Self::Checked {
                 fingerprint: required(fields.fingerprint, "fingerprint")?,
                 snapshot: fields.snapshot,
@@ -157,6 +189,7 @@ impl<'de> Deserialize<'de> for Reply {
                 message: required(fields.message, "message")?,
                 commit: fields.commit,
                 recovery_required: fields.recovery_required.unwrap_or(false),
+                rewritten: fields.rewritten.unwrap_or_default(),
             },
             "merge_file" => Self::MergeFile {
                 file: required(fields.file, "file")?,

@@ -40,6 +40,9 @@ struct Data {
     /// Compatibility with the first checkpoint shape; new writes put compact text in `git.diff`.
     #[serde(default)]
     diff: Option<FileDiff>,
+    #[serde(default)] local_compare:Option<local_compare::Comparison>,
+    #[serde(default)] revision_tree:Option<revision_tree::Browser>,
+    #[serde(default)] range:Option<range::Page>,
 }
 
 /// Borrow large values during checkpoint serialization instead of cloning complete text documents.
@@ -54,11 +57,16 @@ struct DataRef<'a> {
     history_ref: &'a str,
     history_tip: &'a Option<String>,
     detail: &'a Option<CommitDetail>,
+    local_compare:&'a Option<local_compare::Comparison>,
+    revision_tree:&'a Option<revision_tree::Browser>,
+    range:&'a Option<range::Page>,
 }
 
 /// Navigation checkpoints are cheap enough for ordinary key events and contain no document text.
 #[derive(Deserialize, Serialize)]
 struct Navigation {
+    #[serde(default)] worktree_parent:String,
+    #[serde(default)] last_worktree:Option<String>,
     version: u32,
     page: Page,
     focus: String,
@@ -69,6 +77,7 @@ struct Navigation {
     collapsed: BTreeSet<String>,
     /// Bind navigation to the repository data it intended, including an unfinished branch switch.
     history_ref: String,
+    #[serde(default)] revision_expanded:BTreeSet<String>,
 }
 
 /// Stable repository/ref data is independent from each newly appended history page.
@@ -193,7 +202,7 @@ impl State {
         let reference_changed = nav.history_ref != data.history_ref;
         let detail_changed = nav.page == Page::Detail && data.detail.as_ref().is_none_or(|detail|
             nav.selected.get("history") != Some(&detail.commit.oid));
-        let mut restored = State { persistent_ui: true, cached_mutable: true,
+        let mut restored = State { worktree_parent:nav.worktree_parent,last_worktree:nav.last_worktree,persistent_ui: true, cached_mutable: true,
             page: if nav.page == Page::Merge { Page::History } else { nav.page },
             focus: nav.focus, section: nav.section, reference_section: nav.reference_section,
             commit_expanded: nav.commit_expanded, selected: nav.selected, collapsed: nav.collapsed,
@@ -204,8 +213,15 @@ impl State {
             history_checkpoint_chunks: data.history_chunks.unwrap_or(0), history_checkpoint_sizes: checkpoint_sizes,
             history_revision: 1, history_more: data.history_more,
             history_ref: data.history_ref, history_tip: data.history_tip, detail: data.detail,
-            diff: data.diff.filter(|diff| matches!(diff.source, DiffSource::History { .. })),
+            diff: data.diff,local_compare:data.local_compare,revision_tree:data.revision_tree,range:data.range,
             ..State::default() };
+        if let Some(comparison)=restored.local_compare.as_mut(){
+            comparison.selected=restored.selected.get("local-files").cloned().or_else(||comparison.selected.clone());comparison.rebuild();
+        }
+        if let Some(tree)=restored.revision_tree.as_mut(){
+            tree.expanded=nav.revision_expanded;tree.selected=restored.selected.get("revision-tree").cloned().or_else(||tree.selected.clone());tree.project();
+        }
+        if restored.page==Page::Local && restored.local_compare.is_none() || restored.page==Page::Revision && restored.revision_tree.is_none(){restored.page=Page::History;restored.diff=None;}
         restored.references.restore(&restored.collapsed, &restored.snapshot.as_ref().unwrap().references);
         restored.work_tree.rebuild(&restored.snapshot.as_ref().unwrap().files, &restored.selections);
         restored.files_directories = restored.detail.as_ref().map(|detail| view::file_directories(&detail.files)).unwrap_or_default();
@@ -227,7 +243,7 @@ impl State {
         if restored.page == Page::Detail && restored.detail.is_none() { restored.page = Page::History; }
         if restored.page == Page::Detail {
             if let Some(diff) = restored.diff.as_ref() {
-                let DiffSource::History { commit, parent } = &diff.source else { unreachable!() };
+                let DiffSource::History { commit, parent } = &diff.source else { return None; };
                 if restored.detail.as_ref().is_none_or(|detail| detail.commit.oid != *commit || detail.parent != *parent
                     || !detail.files.iter().any(|file| file.path == diff.path)) { return None; }
                 restored.history_file = Some(HistoryFile { commit: commit.clone(), parent: *parent, path: diff.path.clone() });
@@ -266,9 +282,9 @@ impl State {
                 history_graph_overflow: self.history_graph_overflow,
                 history_more: self.history_more || self.history_checkpoint_len < self.history.len(),
                 history_ref: self.history_switch.as_deref().unwrap_or(&self.history_ref), history_tip: &self.history_tip,
-                detail: &self.detail };
+                detail: &self.detail,local_compare:&self.local_compare,revision_tree:&self.revision_tree,range:&self.range };
             if let Ok(data) = serde_json::to_value(data) { patch.insert(DATA.into(), data); }
-            let diff = self.diff.as_ref().filter(|diff| matches!(diff.source, DiffSource::History { .. }));
+            let diff = self.diff.as_ref();
             let identity = diff.map(diff_identity);
             if identity != self.persisted_diff {
                 // A compact JSON string avoids expanding tens of thousands of tuples into Value arrays.
@@ -326,9 +342,10 @@ impl State {
 
     /// Preserve browsing choices without saving menu intent, pending writes or temporary Vim modes.
     fn navigation(&self) -> Navigation {
-        Navigation { version: VERSION, page: self.page, focus: self.focus.clone(), section: self.section.clone(),
+        Navigation { worktree_parent:self.worktree_parent.clone(),last_worktree:self.last_worktree.clone(),version: VERSION, page: self.page, focus: self.focus.clone(), section: self.section.clone(),
             reference_section: self.reference_section.clone(), commit_expanded: self.commit_expanded,
-            selected: self.selected.clone(), collapsed: self.collapsed.clone(), history_ref: self.history_ref.clone() }
+            selected: self.selected.clone(), collapsed: self.collapsed.clone(), history_ref: self.history_ref.clone(),
+            revision_expanded:self.revision_tree.as_ref().map(|tree|tree.expanded.clone()).unwrap_or_default() }
     }
 }
 

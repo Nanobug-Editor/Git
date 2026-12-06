@@ -1,8 +1,8 @@
 name = "Git"
 id = "git"
-version = "0.1.37"
+version = "0.1.43"
 description = "Native Git history, selective commits and three-way merge resolution."
-permissions = ["read_project", "run_tool"]
+permissions = ["read_project", "read_document", "edit_document", "change_files", "run_tool"]
 keymaps = "keymaps.toml"
 
 [engines]
@@ -12,7 +12,7 @@ nanobug = "^0.1.1"
 ui_update = "ui-update-1"
 file_changes = "file-changes-2026-12-05-1"
 ui_state = "ui-state-1"
-native_panel = "native-panel-2026-12-05-3"
+native_panel = "native-panel-2026-12-06-2"
 
 [[modules]]
 id = "git"
@@ -34,8 +34,18 @@ executable = { name = "git", version_args = ["--version"], version_prefix = "git
 [tools.git]
 path_setting = "git-path"
 
+[settings.shelve-local-changes]
+title = "Preserve local changes using Shelf (off: Stash)"
+default = true
+description = "Shelf preserves tracked text and binary changes. Turn off to use Git Stash, including untracked files."
+
 [tools.git-helper]
 executable = "nanobug-git-helper.exe"
+
+[settings.update-with-rebase]
+title = "Update with rebase (off: merge)"
+default = false
+description = "Fetch the configured upstream, then integrate using the selected method."
 
 [translations.zh-CN]
 description = "原生 Git 历史、选择性提交与三栏合并冲突处理。"

@@ -5,6 +5,15 @@ use nanobug_plugin_sdk::panel::*;
 use super::view::{leaf, split};
 
 impl State {
+    /// The remote picker carries the original menu plan through the destination name form.
+    pub(super) fn choose_destination(&mut self,operation:Value){
+        let Some(snapshot)=&self.snapshot else{return};
+        if snapshot.remotes.is_empty(){self.message="当前仓库没有配置远端。".into();return;}
+        self.menu=Some(Menu{title:"选择远端".into(),on_close:Some("close-menu".into()),items:snapshot.remotes.iter().map(|remote|{
+            let mut operation=operation.clone();operation["remote"]=remote.clone().into();
+            MenuItem{label:remote.clone(),action:"branch-name".into(),argument:json!({"title":format!("{remote} / 目标分支"),"text":snapshot.branch,"field":"branch","operation":operation}),disabled:false}
+        }).collect()});
+    }
     /// Show targets from the current repository before any commit or push is attempted.
     pub(super) fn choose_remote(&mut self, intent: &str) {
         let remotes = self.snapshot.as_ref().map(|snapshot| snapshot.remotes.clone()).unwrap_or_default();
@@ -23,6 +32,22 @@ impl State {
     /// Convert one declared menu/form choice into a single helper operation.
     pub(super) fn branch_action(&mut self, action: &str, argument: &Value) -> Option<Value> {
         match action {
+            "review-message"=>{if let Some(review)=&mut self.review{if review.operation["kind"]=="fixup"&&review.operation["squash"]==true{review.operation["plan"]["entries"][0]["message"]=argument["text"].clone();}else if review.operation["kind"]=="amend_paused"{review.operation["message"]=argument["text"].clone();}}}
+            "review-confirm"=>{
+                let review=self.review.take()?;
+                if review.operation["kind"]=="host_file_plan" {
+                    if let Ok(operation)=serde_json::from_value(review.operation["file_operation"].clone()){self.file_operations.push(operation);}
+                    return None;
+                }
+                return Some(review.operation);
+            }
+            "review-cancel"=>{self.review=None;let section=self.section.clone();self.focus(&section);}
+            "review-force"=>{
+                let review=self.review.take()?;
+                let mut operation=json!({"kind":"push_review","source":review.operation["source"],"remote":review.operation["remote"],"branch":review.operation["branch"],"force":true});
+                if let Some(expected)=review.operation.get("_expected"){operation["_expected"]=expected.clone();}return Some(operation);
+            }
+            "branch-navigate" => {self.menu=None;return self.navigate_commit(argument["oid"].as_str().unwrap_or("").into());}
             "branch-execute" => { self.menu = None; return argument.get("operation").cloned(); }
             "branch-name" => {
                 let operation = argument.get("operation").cloned().unwrap_or(Value::Null);
@@ -32,6 +57,14 @@ impl State {
                 self.prompt(title, text, operation, field);
             }
             "prompt-change" => { if let Some(prompt) = &mut self.prompt { if let Some(text) = argument.get("text").and_then(Value::as_str) { prompt.text = text.into(); } } }
+            "prompt-change-set"=>{if let Some(prompt)=&mut self.prompt{prompt.text=argument["id"].as_str().unwrap_or("").into();prompt.id+=1;self.focus("prompt");}}
+            "prompt-toggle" => { if let Some(prompt)=&mut self.prompt {
+                let field=argument["field"].as_str().unwrap_or("");
+                if ["checkout","unset_upstream","reverse","overwrite","_clipboard"].contains(&field) {prompt.operation[field]=json!(!prompt.operation[field].as_bool().unwrap_or(false));}
+            } }
+            "prompt-base" => {if let Some(prompt)=&mut self.prompt {prompt.operation["base"]=argument["text"].clone();}}
+            "prompt-encoding" => {if let Some(prompt)=&mut self.prompt {prompt.operation["encoding"]=json!(match prompt.operation["encoding"].as_str(){Some("UTF-8")=>"UTF-16LE",Some("UTF-16LE")=>"UTF-16BE",_=>"UTF-8"});}}
+            "prompt-message" => {if let Some(prompt)=&mut self.prompt {prompt.operation["message"]=argument["text"].clone();}}
             "prompt-cancel" => { self.prompt = None; let section = self.section.clone(); self.focus(&section); }
             "prompt-confirm" => {
                 if let Some(prompt) = self.prompt.take() {
@@ -40,6 +73,10 @@ impl State {
                     let mut operation = prompt.operation;
                     if prompt.field == "upstream.branch" { operation["upstream"]["branch"] = json!(value); }
                     else { operation[&prompt.field] = json!(value); }
+                    if operation["kind"]=="export_patch" {
+                        if operation["_clipboard"]==true {operation["destination"]=Value::Null;}
+                        operation.as_object_mut().unwrap().remove("_clipboard");
+                    }
                     let section = self.section.clone(); self.focus(&section);
                     return Some(operation);
                 }
@@ -48,8 +85,11 @@ impl State {
             "remote-upstream" => self.choose_remote("upstream"),
             "remote-push" => {
                 self.menu = None;
-                if self.snapshot.as_ref().is_some_and(|snapshot| snapshot.upstream.is_some()) { return Some(json!({"kind":"push"})); }
-                self.choose_remote("push");
+                let snapshot=self.snapshot.as_ref()?;
+                let operation=json!({"kind":"push_review","source":snapshot.head,"remote":null,"branch":null,"force":false,
+                    "_expected":{"head":snapshot.head,"branch":snapshot.branch}});
+                if snapshot.upstream.is_some(){return Some(operation);}
+                self.choose_destination(operation);
             }
             "remote-pull" => { self.menu = None; return Some(json!({"kind":"pull_fast_forward"})); }
             "remote-select" => {
@@ -98,11 +138,61 @@ impl State {
     }
 
     /// A name/destination form uses the same native Vim editor and character buttons.
+    pub(super) fn review_layout(&self,panes:&mut Vec<Pane>)->Layout{
+        let review=self.review.as_ref().unwrap();
+        panes.push(Pane{id:"operation-review".into(),title:review.title.clone(),on_focus:None,bindings:vec![],content:Content::List{rows:review.lines.iter().enumerate().map(|(index,text)|Row{id:index.to_string(),text:text.clone(),..Default::default()}).collect(),header:vec![],selected:None,on_select:None,on_activate:None,on_reach_end:None}});
+        let mut items=vec![MenuItem{label:"执行(&Y)".into(),action:"review-confirm".into(),argument:Value::Null,disabled:false},MenuItem{label:"取消(&N)".into(),action:"review-cancel".into(),argument:Value::Null,disabled:false}];
+        if review.operation["kind"]=="push_exact"&&review.operation["force"]==false{items.push(MenuItem{label:"审阅强制推送…(&F)".into(),action:"review-force".into(),argument:Value::Null,disabled:false});}
+        panes.push(Pane{id:"review-actions".into(),title:String::new(),on_focus:None,bindings:vec![],content:Content::Buttons{items}});
+        let mut layout=vec![(Size::Flex(1),leaf("operation-review"))];
+        if review.operation["kind"]=="fixup"&&review.operation["squash"]==true{
+            panes.push(Pane{id:"review-message".into(),title:"合并后的提交消息".into(),on_focus:None,bindings:vec![],content:Content::Text{document:TextDocument{id:format!("fixup-message:{}",review.operation["plan"]["head"]),text:review.operation["plan"]["entries"][0]["message"].as_str().unwrap_or("").into(),on_change:Some("review-message".into()),..Default::default()}.into()}});
+            layout.push((Size::Flex(2),leaf("review-message")));
+        }
+        if review.operation["kind"]=="amend_paused" {
+            panes.push(Pane{id:"review-message".into(),title:"提交消息".into(),on_focus:None,bindings:vec![],content:Content::Text{document:TextDocument{id:format!("amend-message:{}",review.operation["head"]),text:review.operation["message"].as_str().unwrap_or("").into(),on_change:Some("review-message".into()),..Default::default()}.into()}});
+            layout.push((Size::Flex(2),leaf("review-message")));
+        }
+        layout.push((Size::Fixed(3),leaf("review-actions")));split(Axis::Vertical,layout)
+    }
+
+    /// Native text forms retain their captured operation until explicit confirmation.
     pub(super) fn prompt_layout(&self, panes: &mut Vec<Pane>) -> Layout {
         let prompt = self.prompt.as_ref().unwrap();
+        let mut layout=vec![(Size::Fixed(5),leaf("prompt"))];
+        if prompt.operation["kind"]=="undo_commit" && let Some(snapshot)=&self.snapshot {
+            if !snapshot.change_sets.is_empty(){
+                panes.push(Pane{id:"existing-change-sets".into(),title:"已有本地改动集".into(),on_focus:None,bindings:vec![],content:Content::List{rows:snapshot.change_sets.iter().map(|set|Row{id:set.name.clone(),text:set.name.clone(),..Default::default()}).collect(),header:vec![],selected:None,on_select:Some("prompt-change-set".into()),on_activate:Some("prompt-change-set".into()),on_reach_end:None}});
+                layout.push((Size::Flex(1),leaf("existing-change-sets")));
+            }
+        }
         panes.push(Pane { id: "prompt".into(), title: prompt.title.clone(), on_focus: None, bindings: vec![KeyBinding { key: "Enter".into(), action: "prompt-confirm".into(), argument: Value::Null }], content: Content::Text { document: TextDocument { id: format!("prompt:{}", prompt.id), text: prompt.text.clone(), on_change: Some("prompt-change".into()), ..Default::default() }.into() } });
         panes.push(Pane { id: "prompt-buttons".into(), title: String::new(), on_focus: None, bindings: vec![], content: Content::Buttons { items: vec![MenuItem { label: "确定(&Y)".into(), action: "prompt-confirm".into(), argument: Value::Null, disabled: prompt.text.trim().is_empty() }, MenuItem { label: "取消(&N)".into(), action: "prompt-cancel".into(), argument: Value::Null, disabled: false }] } });
-        split(Axis::Vertical, vec![(Size::Flex(1), leaf("prompt")), (Size::Fixed(3), leaf("prompt-buttons"))])
+        let option=if prompt.operation["kind"]=="create_reference" && prompt.operation["tag"]==false {Some(("checkout","创建后签出"))}
+            else if prompt.operation["kind"]=="rename_reference" {Some(("unset_upstream","取消跟踪上游分支"))}else{None};
+        if let Some((field,label))=option {
+            panes.push(Pane {id:"prompt-options".into(),title:String::new(),on_focus:None,bindings:vec![],content:Content::Buttons{items:vec![MenuItem{
+                label:format!("{} {label}",if prompt.operation[field]==true {"☑"}else{"☐"}),action:"prompt-toggle".into(),argument:json!({"field":field}),disabled:false}]}});
+            layout.push((Size::Fixed(3),leaf("prompt-options")));
+        }
+        if prompt.operation["kind"]=="create_reference" && prompt.operation["tag"]==true {
+            panes.push(Pane {id:"prompt-annotation".into(),title:"标签说明（可选；填写后创建附注标签）".into(),on_focus:None,bindings:vec![],content:Content::Text{document:TextDocument{
+                id:format!("prompt-annotation:{}",prompt.id),text:prompt.operation["message"].as_str().unwrap_or("").into(),on_change:Some("prompt-message".into()),..Default::default()}.into()}});
+            layout.push((Size::Flex(1),leaf("prompt-annotation")));
+        }
+        if prompt.operation["kind"]=="export_patch" {
+            panes.push(Pane{id:"patch-base".into(),title:"基准目录（相对仓库根目录，可留空）".into(),on_focus:None,bindings:vec![],content:Content::Text{document:TextDocument{id:format!("patch-base:{}",prompt.id),text:prompt.operation["base"].as_str().unwrap_or("").into(),on_change:Some("prompt-base".into()),..Default::default()}.into()}});
+            layout.push((Size::Fixed(4),leaf("patch-base")));
+            let mut items=Vec::new();
+            for (field,label) in [("_clipboard","复制到剪贴板"),("reverse","反向补丁"),("overwrite","允许覆盖现有输出文件")] {
+                items.push(MenuItem{label:format!("{} {label}",if prompt.operation[field]==true{"☑"}else{"☐"}),action:"prompt-toggle".into(),argument:json!({"field":field}),disabled:false});
+            }
+            items.push(MenuItem{label:format!("编码: {}",prompt.operation["encoding"].as_str().unwrap_or("UTF-8")),action:"prompt-encoding".into(),argument:Value::Null,disabled:false});
+            panes.push(Pane{id:"patch-options".into(),title:String::new(),on_focus:None,bindings:vec![],content:Content::Buttons{items}});
+            layout.push((Size::Fixed(5),leaf("patch-options")));
+        }
+        layout.push((Size::Fixed(3),leaf("prompt-buttons")));
+        split(Axis::Vertical,layout)
     }
 }
 

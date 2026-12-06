@@ -19,6 +19,35 @@ fn state() -> State {
     state
 }
 
+#[test]
+fn resolved_replay_uses_pending_selection_form_and_disables_push(){
+    let mut state=state();
+    let mut snapshot=repository();
+    snapshot.merge=Some(MergeState{conflicts:vec![],plugin_started:true,source:None,operation:"revert".into(),stopped:Some("reverting-oid".into())});
+    let response=Response{result:Ok(Reply::LocalChanges{snapshot,draft:"Revert reviewed change".into()})};
+    state.receive(&json!({"kind":"continue_operation","action":"continue"}),&Ok(json!({"code":0,"truncated":false,"stderr":"","stdout":serde_json::to_string(&response).unwrap()})),None);
+    assert!(state.page==Page::Work);assert_eq!(state.focus,"work-files");
+    assert_eq!(state.draft,"Revert reviewed change");
+    state.work_action("check-file",&json!({}),"work-files","unstaged:src/a.rs");
+    let operation=state.work_action("commit",&json!({}),"commit","").unwrap();
+    assert_eq!(operation["kind"],"commit_replay");assert_eq!(operation["stopped"],"reverting-oid");
+    assert_eq!(operation["selections"].as_array().unwrap().len(),1);
+    assert!(state.work_action("commit-push",&json!({}),"commit","").is_none());
+}
+
+/// A repository result that prepared its message earlier must not overwrite typing during IO.
+#[test]
+fn delayed_replay_form_preserves_a_newer_commit_draft(){
+    let mut state=state();
+    let opened=state.handle(input(PluginEvent::Ui{action:"branch-execute".into(),argument:json!({"operation":{"kind":"continue_operation","action":"continue"}})},"old draft"));
+    let token=opened.services.first().unwrap().token;
+    assert_eq!(state.pending[&token].operation["previous_draft"],"old draft");
+    let result=Response{result:Ok(Reply::LocalChanges{snapshot:repository(),draft:"generated revert message".into()})};
+    let output=state.handle(input(PluginEvent::ServiceResult{result:nanobug_plugin_sdk::ServiceResult{token,value:Ok(json!({"code":0,"truncated":false,"stderr":"","stdout":serde_json::to_string(&result).unwrap()}))}},"new draft typed during IO"));
+    assert_eq!(state.draft,"new draft typed during IO");
+    assert_eq!(output.draft_edit.unwrap().expected,"old draft");
+}
+
 fn action(state: &mut State, pane: &str, action: &str, id: &str) -> Output {
     let output = state.handle(input(PluginEvent::Ui { action: action.into(),
         argument: json!({"pane":pane,"focus":pane,"id":id}) }, "commit description"));
@@ -35,8 +64,8 @@ fn response(state: &mut State, token: u32, reply: Reply) -> Output {
 
 fn diff(path: &str) -> FileDiff {
     FileDiff { path: path.into(), source: DiffSource::Unstaged,
-        old: TextVersion { text: "before\n".into(), exists: true, mode: "100644".into() },
-        new: TextVersion { text: String::new(), exists: false, mode: String::new() },
+        old: TextVersion { binary: None, text: "before\n".into(), exists: true, mode: "100644".into() },
+        new: TextVersion { binary: None, text: String::new(), exists: false, mode: String::new() },
         version: "v1".into(), rows: vec![], changes: vec![] }
 }
 
@@ -78,6 +107,8 @@ fn entry_previews_first_file_and_escape_walks_back_to_draft() {
     assert_eq!(state.focus, "work-files");
     action(&mut state, "work-files", "escape", "");
     action(&mut state, "commit", "escape", "");
+    assert!(state.opened);
+    action(&mut state, "commit", "close", "");
     assert!(!state.opened);
 }
 
@@ -102,8 +133,7 @@ fn rapid_cursor_previews_reuse_identical_reads_and_ignore_obsolete_text_and_erro
     assert!(response(&mut state, middle.services[0].token, Reply::Diff { diff: diff("src/nested/b.rs") }).services.is_empty());
     assert_eq!(state.diff.as_ref().unwrap().path, "src/z.rs");
     let pending = action(&mut state, "work-files", "select", "unstaged:src/a.rs");
-    action(&mut state, "work-files", "escape", "");
-    action(&mut state, "commit", "escape", "");
+    action(&mut state, "work-files", "close", "");
     assert!(response(&mut state, pending.services[0].token, Reply::Diff { diff: diff("src/a.rs") }).services.is_empty());
     assert!(state.diff.is_none(), "closed panels must not accept late content");
 }

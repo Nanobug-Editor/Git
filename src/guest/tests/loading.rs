@@ -29,8 +29,8 @@ fn detail() -> CommitDetail {
 /// Return a small valid paired document for the automatically selected file.
 fn diff() -> FileDiff {
     FileDiff { path: "src/nested/a.rs".into(), source: DiffSource::History { commit: "a".repeat(40), parent: 0 },
-        old: TextVersion { text: String::new(), exists: false, mode: "100644".into() },
-        new: TextVersion { text: "let value = 1;\n".into(), exists: true, mode: "100644".into() },
+        old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
+        new: TextVersion { binary: None, text: "let value = 1;\n".into(), exists: true, mode: "100644".into() },
         version: "one".into(), rows: vec![], changes: vec![] }
 }
 
@@ -74,7 +74,7 @@ fn closed_browse_caches_history_without_reopening_or_stealing_another_section() 
     assert!(closed.services.is_empty());
     assert!(!state.opened);
     let reopened = state.handle(command());
-    assert_eq!(operation(&reopened)["kind"], "snapshot");
+    assert_eq!(operation(&reopened)["kind"], "check");
     assert_eq!(state.history.len(), 1);
     state.action("section", &json!({"section":"tags"}));
     assert_eq!(state.focus, "tags");

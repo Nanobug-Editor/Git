@@ -5,6 +5,14 @@ use std::io::{Read, Write};
 
 /// Read a single request from the host and execute it in the captured project directory.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args=std::env::args().skip(1).collect::<Vec<_>>();
+    // Git retains the prepared reverse patch and sequencer stop while the native UI collects
+    // a file selection and message. No external editor or automatic commit runs here.
+    if args.first().is_some_and(|arg|arg=="--commit-review"){
+        nanobug_git_plugin::repository::replay_editor(&args).map_err(std::io::Error::other)?;
+        std::process::exit(1);
+    }
+    if !args.is_empty(){nanobug_git_plugin::repository::rewrite_editor(&args).map_err(std::io::Error::other)?;return Ok(());}
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(MAX_CONTROL_BYTES as u64 + 1)

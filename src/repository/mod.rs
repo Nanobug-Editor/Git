@@ -1,14 +1,33 @@
 //! Execute project-bound Git operations without a shell or changing the worktree implicitly.
 
 mod branches;
+mod patch;
+mod file_plan;
+mod reference_delete;
+mod revision_tree;
 mod browse;
 mod commit;
 mod diff;
 mod history;
 mod merge;
 mod operation_lock;
+mod operation_plan;
 mod pending;
 mod process;
+mod preservation;
+mod shelf;
+mod workflow;
+mod sync;
+mod push;
+mod reset;
+mod local_changes;
+mod replay;
+mod rewrite;
+mod fixup;
+mod worktree;
+mod menu_state;
+pub use rewrite::editor as rewrite_editor;
+pub use replay::editor as replay_editor;
 
 use crate::protocol::{
     Failure, Operation, Reference, ReferenceKind, Reply, Request, Response, Snapshot,
@@ -17,14 +36,35 @@ use process::Git;
 use std::path::Path;
 
 /// Execute one complete request rooted at the host-authorized project directory.
-pub fn execute(root: &Path, request: Request) -> Response {
+pub fn execute(root: &Path, mut request: Request) -> Response {
+    let plan_id=if let Operation::ExecutePlan{plan}=&request.operation {
+        let plan=plan.clone();
+        request.operation=plan.operation;
+        request.expected=Some(plan.expected);
+        Some(plan.id)
+    } else {None};
+    let mut record=None;
     let result = (|| {
         let mut git = Git::new(root, &request.git_path)?;
         if !matches!(request.operation, Operation::Probe) {
             git.enter_repository()?;
         }
+        if matches!(request.operation,Operation::ExecutePlan{..}) {return Err(failure("操作计划不能嵌套"));}
         let _write_guard = match &request.operation {
             Operation::Probe
+            | Operation::MenuEligibility{..}
+            | Operation::PrepareWorktree{..}
+            | Operation::PrepareFixup{..}
+            | Operation::PrepareRewrite{..}
+            | Operation::ReplayReview{..}
+            | Operation::PushReview{..}
+            | Operation::Preservations
+            | Operation::FilePlan{..}
+            | Operation::CompareLocal{..}
+            | Operation::ExportPatch{..}
+            | Operation::RevisionTree{..}
+            | Operation::RevisionBlob{..}
+            | Operation::Related{..}
             | Operation::Snapshot
             | Operation::WorkPreview { .. }
             | Operation::Check { .. }
@@ -44,6 +84,18 @@ pub fn execute(root: &Path, request: Request) -> Response {
         if _write_guard.is_some()
             && let Some(expected) = &request.expected
         {
+            if let Some(target) = &expected.target {
+                let same_root = std::fs::canonicalize(&target.root).ok() == std::fs::canonicalize(git.root()).ok();
+                let common = common_directory(&git)?;
+                let same_reference = match &target.reference {
+                    Some(reference) if reference.name.starts_with("refs/") =>
+                        git.text(&["rev-parse", "--verify", "--end-of-options", &reference.name]).ok().as_deref() == Some(reference.oid.as_str()),
+                    Some(_) => false, None => true,
+                };
+                if !same_root || common != target.common_dir || !same_reference {
+                    return Err(failure("菜单目标的仓库或引用已变化，请重新选择操作；未执行写入"));
+                }
+            }
             let branch = git
                 .text(&["symbolic-ref", "--quiet", "--short", "HEAD"])
                 .ok();
@@ -53,7 +105,36 @@ pub fn execute(root: &Path, request: Request) -> Response {
                 ));
             }
         }
+        if let Some(id)=plan_id {
+            if _write_guard.is_none() {return Err(failure("操作计划必须包含写入动作"));}
+            record=Some(operation_plan::Record::begin(&git,&id,&request.operation)?);
+        }
         match request.operation {
+            operation @ (Operation::PrepareWorktree{..}|Operation::CreateWorktree{..})=>worktree::dispatch(&git,operation),
+            Operation::PrepareFixup{target,selections,message,squash,strategy}=>fixup::prepare(&git,&target,selections,message,squash,strategy),
+            Operation::Fixup{plan,selections,message,squash,strategy}=>fixup::execute(&git,plan,selections,message,squash,strategy),
+            Operation::ResumeFixup=>fixup::resume(&git),
+            Operation::PrepareRewrite{commits,action}=>rewrite::prepare(&git,commits,&action),
+            Operation::Rewrite{plan}=>rewrite::execute(&git,plan),
+            Operation::ReplayReview{items,revert}=>replay::review(&git,items,revert),
+            Operation::Replay{items,revert}=>replay::execute(&git,items,revert),
+            Operation::CommitReplay{stopped,message,selections,expected_head}=>replay::commit(&git,&stopped,&message,&selections,expected_head.as_deref()),
+            Operation::UndoCommit{commit,name,previous_draft}=>local_changes::undo(&git,&commit,&name,&previous_draft),
+            Operation::SelectChangeSet{id,previous_draft}=>local_changes::select(&git,&id,&previous_draft),
+            Operation::MenuEligibility{head,commits,references}=>menu_state::read(&git,&head,&commits,&references),
+            Operation::AmendPausedReview=>rewrite::amend_review(&git),
+            Operation::AmendPaused{head,message,fingerprint}=>rewrite::amend(&git,&head,&message,&fingerprint),
+            Operation::ResetReview{target,mode}=>reset::review(&git,&target,&mode),
+            Operation::Reset{target,mode,fingerprint}=>reset::execute(&git,&target,&mode,&fingerprint),
+            Operation::Update{remote,branch,rebase,set_upstream}=>sync::update(&git,remote,branch,rebase,set_upstream),
+            Operation::PushReview{source,remote,branch,force}=>push::review(&git,&source,remote,branch,force),
+            Operation::PushExact{source,remote,branch,previous,force}=>push::execute(&git,&source,&remote,&branch,previous.as_deref(),force),
+            operation @ (Operation::Rebase{..}|Operation::CheckoutRebase{..}|Operation::ContinueOperation{..})=>workflow::dispatch(&git,operation),
+            Operation::Smart{operation,strategy,force}=>preservation::smart(&git,*operation,&strategy,force),
+            Operation::Preservations=>Ok(Reply::Preservations{records:preservation::list(&git)?}),
+            Operation::RestorePreserved{id,action}=>preservation::restore(&git,&id,&action),
+            Operation::FilePlan{source,path,version,delete}=>file_plan::prepare(&git,source,&path,&version,delete),
+            Operation::ExecutePlan{..} => unreachable!("nested plans rejected before dispatch"),
             Operation::Probe => {
                 let version = git.text(&["--version"])?;
                 if !version.starts_with("git version ") {
@@ -67,6 +148,12 @@ pub fn execute(root: &Path, request: Request) -> Response {
             Operation::Snapshot => Ok(Reply::Snapshot {
                 snapshot: snapshot(&git)?,
             }),
+            Operation::CompareLocal{revision} => {
+                let revision=git.commit(&revision)?;
+                let files=history::changed_files(&git.text(&["diff","--name-status","--no-renames","-z",&revision,"--"])?)?;
+                Ok(Reply::LocalFiles{revision,files})
+            },
+            Operation::ExportPatch{commits,base,reverse,encoding,destination,overwrite} => patch::export(&git,&commits,&base,reverse,&encoding,destination.as_deref(),overwrite),
             Operation::WorkPreview { source, path } => Ok(pending::preview(
                 &git, snapshot(&git)?, source.as_ref(), path.as_deref(), String::new())),
             Operation::Browse { reference, limit } => browse::initial(&git, reference.as_deref(), limit),
@@ -102,6 +189,9 @@ pub fn execute(root: &Path, request: Request) -> Response {
             Operation::Diff { source, path } => Ok(Reply::Diff {
                 diff: diff::read(&git, source, &path)?,
             }),
+            Operation::RevisionTree{revision,path,skip} => revision_tree::directory(&git,&revision,&path,skip),
+            Operation::RevisionBlob{revision,path} => revision_tree::blob(&git,&revision,&path),
+            Operation::Related{commit,children} => history::related(&git,&commit,children),
             Operation::Stage { path, version } => pending::stage(&git, &path, &version, true),
             Operation::Unstage { path, version } => pending::stage(&git, &path, &version, false),
             Operation::Commit {
@@ -125,23 +215,30 @@ pub fn execute(root: &Path, request: Request) -> Response {
                 branches::dispatch(&git, Operation::SetUpstream { remote, branch })?;
                 branches::dispatch(&git, Operation::Push)
             }
-            operation @ (Operation::Checkout { .. }
-            | Operation::CreateBranch { .. }
+            Operation::DeleteReference{reference,oid,force} => reference_delete::delete(&git,&reference,&oid,force),
+            Operation::RestoreReference{reference,oid} => reference_delete::restore(&git,&reference,&oid),
+            operation @ (Operation::Checkout { .. }| Operation::CheckoutRemote { .. }
+            | Operation::CheckoutRevision { .. })=>preservation::checkout(&git,operation),
+            operation @ (
+            Operation::CreateBranch { .. }
+            | Operation::CreateReference { .. }
+            | Operation::RenameReference { .. }
             | Operation::RenameBranch { .. }
             | Operation::DeleteBranch { .. }
             | Operation::Fetch { .. }
-            | Operation::CheckoutRemote { .. }
             | Operation::SetUpstream { .. }
             | Operation::Push
             | Operation::PullFastForward) => branches::dispatch(&git, operation),
             operation @ (Operation::StartMerge { .. }
             | Operation::MergeFile { .. }
             | Operation::TransformMerge { .. }
+            | Operation::ResolveMergeFile {..}
             | Operation::SaveMergeFile { .. }
             | Operation::FinishMerge
             | Operation::AbortMerge) => merge::dispatch(&git, operation),
         }
     })();
+    if let Some(record)=record {record.finish(&result);}
     Response { result }
 }
 
@@ -199,6 +296,8 @@ fn snapshot(git: &Git) -> Result<Snapshot, Failure> {
     }
     let (files, conflicts) = pending::files(git)?;
     let remotes = git.text(&["remote"])?.lines().map(str::to_owned).collect();
+    let remote_urls=git.text(&["config","--null","--get-regexp",r"^remote\..*\.url$"]).unwrap_or_default()
+        .split('\0').filter_map(|record| {let(key,url)=record.split_once('\n')?;Some((key.strip_prefix("remote.")?.strip_suffix(".url")?.to_owned(),url.to_owned()))}).collect();
     let upstream = branch.as_ref().and_then(|branch| {
         let remote = git
             .text(&["config", "--get", &format!("branch.{branch}.remote")])
@@ -212,16 +311,27 @@ fn snapshot(git: &Git) -> Result<Snapshot, Failure> {
         })
     });
     let merge = merge::state(git, conflicts)?;
+    let (change_sets,active_change_set)=local_changes::read(git)?;
     Ok(Snapshot {
+        change_sets,active_change_set,
         root,
+        common_dir: common_directory(git)?,
         head,
         branch,
         references,
         files,
         remotes,
+        remote_urls,
         upstream,
         merge,
     })
+}
+
+/// Canonical common-dir identity is shared by the snapshot guard and linked-worktree write lock.
+fn common_directory(git: &Git) -> Result<String, Failure> {
+    std::fs::canonicalize(git.root().join(git.text(&["rev-parse", "--git-common-dir"])?))
+        .map(|path| path.to_string_lossy().into_owned())
+        .map_err(|error| failure(format!("无法解析仓库目录: {error}")))
 }
 
 /// Return freshly observed state after a successful write.
@@ -236,6 +346,7 @@ fn updated(
             snapshot,
             message,
             commit,
+            rewritten: Default::default(),
             recovery_required: false,
         },
         Err(error) => Reply::Completed {

@@ -16,6 +16,16 @@ pub(super) fn commit(
     selections: &[Selection],
     expected_head: Option<&str>,
 ) -> Result<Reply, Failure> {
+    if super::workflow::running(git).is_some() {return Err(failure("请通过当前操作的继续流程确认冲突提交"));}
+    commit_selected(git,message,selections,expected_head,false)
+}
+
+/// An owned replay uses Git's native commit so author metadata and sequencer markers stay valid.
+pub(super) fn commit_replay(git:&Git,message:&str,selections:&[Selection],expected_head:Option<&str>)->Result<Reply,Failure>{
+    commit_selected(git,message,selections,expected_head,true)
+}
+
+fn commit_selected(git:&Git,message:&str,selections:&[Selection],expected_head:Option<&str>,replay:bool)->Result<Reply,Failure>{
     if message.trim().is_empty() {
         return Err(failure("提交信息不能为空"));
     }
@@ -58,7 +68,7 @@ pub(super) fn commit(
     }
     let mut files: BTreeMap<&str, Vec<&Selection>> = BTreeMap::new();
     for selection in selections {
-        if matches!(selection.source, DiffSource::History { .. }) {
+        if matches!(selection.source, DiffSource::History { .. }|DiffSource::Local{..}) {
             return Err(failure("历史差异不能加入待提交范围"));
         }
         pending::check(git, &selection.path, &selection.version)?;
@@ -88,6 +98,9 @@ pub(super) fn commit(
         let head_file = diff::head(git, path)?;
         let index_file = diff::index(git, path)?;
         let work_file = diff::worktree(git, path)?;
+        if [&head_file,&index_file,&work_file].iter().any(|version|version.binary.is_some()) {
+            return Err(failure("二进制变化只能整文件选择；请同时选择关联的暂存变化"));
+        }
         let staged_result = apply_selection(&head_file, &index_file, &staged)?;
         let unstaged_result = apply_selection(&index_file, &work_file, &unstaged)?;
         let chosen = if unstaged.is_empty() {
@@ -130,11 +143,18 @@ pub(super) fn commit(
         args.extend(["-p", head.as_str()]);
     }
     args.extend(["-F", "-"]);
-    let oid = text(git.run(&args, message.as_bytes(), None)?)?;
     // Prepare the real index replacement before publishing the new commit.
     lock.write(&fs::read(&remaining_index).map_err(io_error)?)?;
+    let oid = if replay {
+        // Like the ordinary commit-tree path, an exact selection cannot run hooks that stage
+        // additional files. Native commit is used here only to consume Git's sequencer marker.
+        let hooks=folder.path().join("hooks");fs::create_dir(&hooks).map_err(io_error)?;
+        let hooks=format!("core.hooksPath={}",hooks.to_string_lossy());
+        git.run(&["-c","core.editor=true","-c",&hooks,"commit","-F","-"],message.as_bytes(),Some(&commit_index))?;
+        git.commit("HEAD")?
+    } else {text(git.run(&args, message.as_bytes(), None)?)?};
     let empty = "0".repeat(oid.len());
-    git.run(
+    if !replay {git.run(
         &[
             "update-ref",
             "-m",
@@ -145,7 +165,7 @@ pub(super) fn commit(
         ],
         &[],
         None,
-    )?;
+    )?;}
     let published = lock.publish();
     let (message, recovery_required) = match published {
         Ok(()) => ("已提交所选改动".into(), false),
@@ -162,6 +182,7 @@ pub(super) fn commit(
             snapshot,
             message,
             commit: Some(oid),
+            rewritten: Default::default(),
             recovery_required,
         },
         Err(error) => Reply::Completed {
@@ -335,7 +356,7 @@ fn apply_selection(
         &comparison.fingerprint, &wanted.into_iter().collect::<Vec<_>>())
         .map_err(|error| failure(error.message))?;
     let all = selected.complete;
-    Ok(TextVersion {
+    Ok(TextVersion { binary: None,
         text: selected.text,
         exists: if all {
             new.exists
@@ -381,7 +402,7 @@ fn transplant(
         None,
     );
     match result {
-        Ok(bytes) => Ok(TextVersion {
+        Ok(bytes) => Ok(TextVersion { binary: None,
             text: String::from_utf8(bytes).map_err(|_| failure("合并后的文本无法编码"))?,
             exists: chosen_unstaged.exists || chosen_staged.exists,
             mode: chosen_staged.mode.clone(),

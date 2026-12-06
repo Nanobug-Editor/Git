@@ -6,11 +6,45 @@ use std::{fs, io::Write, path::PathBuf};
 
 /// Dispatch one explicit branch or synchronization operation.
 pub(super) fn dispatch(git: &Git, operation: Operation) -> Result<Reply, Failure> {
+    dispatch_with_force(git,operation,false)
+}
+
+/// Force is admitted only by the separate, explicit Smart Checkout overwrite choice.
+pub(super) fn dispatch_with_force(git:&Git,operation:Operation,force:bool)->Result<Reply,Failure>{
     let message = match operation {
+        Operation::CreateReference {name,start,tag,checkout,message} => {
+            let commit=git.commit(&start)?;
+            if tag {
+                if name.starts_with('-') || name.len()>1024 {return Err(failure("无效的标签名称"));}
+                git.text(&["check-ref-format",&format!("refs/tags/{name}")])?;
+                if let Some(message)=message.filter(|text| !text.trim().is_empty()) {
+                    git.text(&["tag","--annotate","--message",&message,"--",&name,&commit])?;
+                }else {git.text(&["tag","--",&name,&commit])?;}
+            }else {
+                let name=local_name(git,&name)?;
+                if checkout {git.text(&["switch","--create",name,"--",&commit])?;}
+                else {git.text(&["branch","--",name,&commit])?;}
+            }
+            format!("已创建 {} {name}",if tag {"标签"}else{"分支"})
+        }
+        Operation::RenameReference {branch,name,unset_upstream} => {
+            let branch=local_name(git,&branch)?; let name=local_name(git,&name)?;
+            ensure_not_other_worktree(git,branch)?;
+            git.text(&["branch","--move","--",branch,name])?;
+            if unset_upstream && git.text(&["config","--get",&format!("branch.{name}.remote")]).is_ok() {
+                git.text(&["branch","--unset-upstream","--",name])?;
+            }
+            format!("已将 {branch} 重命名为 {name}")
+        }
+        Operation::CheckoutRevision { revision } => {
+            let revision=git.commit(&revision)?;
+            switch(git,&["--detach","--",&revision],force)?;
+            format!("已签出修订 {}（分离 HEAD）",&revision[..8])
+        }
         Operation::Checkout { branch } => {
             let branch = local_name(git, &branch)?;
             git.text(&["show-ref", "--verify", &format!("refs/heads/{branch}")])?;
-            git.text(&["switch", "--", branch])?;
+            switch(git,&["--",branch],force)?;
             format!("已签出 {branch}")
         }
         Operation::CreateBranch { name, start } => {
@@ -41,7 +75,7 @@ pub(super) fn dispatch(git: &Git, operation: Operation) -> Result<Reply, Failure
         Operation::CheckoutRemote {
             reference,
             local_name,
-        } => checkout_remote(git, &reference, local_name.as_deref())?,
+        } => checkout_remote(git, &reference, local_name.as_deref(),force)?,
         Operation::SetUpstream { remote, branch } => {
             set_upstream(git, &remote, &branch)?;
             format!("已将 {} 关联到 {remote}/{branch}", current(git)?)
@@ -70,7 +104,7 @@ pub(super) fn dispatch(git: &Git, operation: Operation) -> Result<Reply, Failure
 }
 
 /// 校验字面本地分支名；完整引用来自树节点，其他字符串不当作 Git 选项。
-fn local_name<'a>(git: &Git, value: &'a str) -> Result<&'a str, Failure> {
+pub(super) fn local_name<'a>(git: &Git, value: &'a str) -> Result<&'a str, Failure> {
     let name = value.strip_prefix("refs/heads/").unwrap_or(value);
     if name.is_empty() || name.starts_with('-') || name.len() > 1024 || name == "HEAD" {
         return Err(failure("无效的本地分支名称"));
@@ -85,8 +119,18 @@ fn current(git: &Git) -> Result<String, Failure> {
         .map_err(|_| failure("当前是分离 HEAD，请先签出本地分支"))
 }
 
+/// A branch occupied by a different worktree is never mutated through this workspace.
+fn ensure_not_other_worktree(git:&Git, branch:&str)->Result<(),Failure> {
+    if current(git).is_ok_and(|name|name==branch) {return Ok(());}
+    let refs=git.text(&["worktree","list","--porcelain"])?;
+    if refs.lines().any(|line|line==format!("branch refs/heads/{branch}")) {
+        return Err(failure("此分支已被其他工作树占用"));
+    }
+    Ok(())
+}
+
 /// 远端只能来自仓库已配置名称，防止把选项或临时 URL 当作目标。
-fn check_remote(git: &Git, remote: &str) -> Result<(), Failure> {
+pub(super) fn check_remote(git: &Git, remote: &str) -> Result<(), Failure> {
     if remote.starts_with('-') || !git.text(&["remote"])?.lines().any(|name| name == remote) {
         return Err(failure("请选择仓库中已配置的远端"));
     }
@@ -94,7 +138,7 @@ fn check_remote(git: &Git, remote: &str) -> Result<(), Failure> {
 }
 
 /// 先复用跟踪同一完整远程引用的本地分支；不存在时才创建新跟踪分支。
-fn checkout_remote(git: &Git, reference: &str, requested: Option<&str>) -> Result<String, Failure> {
+fn checkout_remote(git: &Git, reference: &str, requested: Option<&str>,force:bool) -> Result<String, Failure> {
     let short = reference.strip_prefix("refs/remotes/").unwrap_or(reference);
     let full = format!("refs/remotes/{short}");
     git.text(&["check-ref-format", &full])?;
@@ -121,7 +165,7 @@ fn checkout_remote(git: &Git, reference: &str, requested: Option<&str>) -> Resul
             .as_deref()
             .filter(|name| tracked.contains(name))
             .unwrap_or(tracked[0]);
-        git.text(&["switch", "--", target])?;
+        switch(git,&["--",target],force)?;
         return Ok(format!("已复用跟踪 {short} 的本地分支 {target}"));
     }
     let remotes = git.text(&["remote"])?;
@@ -140,12 +184,16 @@ fn checkout_remote(git: &Git, reference: &str, requested: Option<&str>) -> Resul
             "本地分支 {name} 已存在但未跟踪 {short}，请指定其他本地名称"
         )));
     }
-    git.text(&["switch", "--track", "-c", name, "--", &full])?;
+    switch(git,&["--track", "-c", name, "--", &full],force)?;
     Ok(format!("已创建并签出 {name}，跟踪 {short}"))
 }
 
+fn switch(git:&Git,arguments:&[&str],force:bool)->Result<String,Failure>{
+    let mut args=vec!["switch"];if force{args.push("--discard-changes");}args.extend_from_slice(arguments);git.text(&args)
+}
+
 /// 获取实际检出分支的单个明确关联，不采用 push.default 或浏览中的引用。
-fn destination(git: &Git) -> Result<(String, String, String), Failure> {
+pub(super) fn destination(git: &Git) -> Result<(String, String, String), Failure> {
     let local = current(git)?;
     let remote = git
         .text(&["config", "--get-all", &format!("branch.{local}.remote")])

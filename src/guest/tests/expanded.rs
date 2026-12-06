@@ -87,6 +87,66 @@ fn expanded_footer_keeps_up_to_three_next_history_rows_and_root_has_no_footer() 
     assert!(rows(&root, "history-summary")[0].graph.as_ref().unwrap().outgoing.is_empty());
 }
 
+/// Only summary double clicks restore history; late preview data cannot reopen the detail.
+#[test]
+fn summary_double_click_collapses_without_reloading_or_republishing_history() {
+    let mut state = state(vec![commit("tip", &["middle"]), commit("middle", &["root"]), commit("root", &[])], false);
+    let mut cache = ListSnapshotCache::default();
+    let initial = resolve(action(&mut state, "select", "history", "middle"), &mut cache);
+    let opened = action(&mut state, "open-commit", "history", "middle");
+    let token = opened.services[0].token;
+    let panel = resolve(opened, &mut cache);
+    let summary = panel.panes.iter().find(|pane| pane.id == "history-summary").unwrap();
+    assert!(!summary.bindings.iter().any(|binding| binding.key == "Click"));
+    assert!(matches!(summary.content, Content::List { on_select: None, .. }));
+    assert!(summary.bindings.iter().any(|binding| binding.key == "DoubleClick" && binding.action == "collapse-commit"));
+    assert!(panel.metadata_actions.iter().any(|action| action == "collapse-commit"));
+    // Neither another pane nor a delayed click for an older commit may close this detail.
+    for (pane, id) in [("history-next", "middle"), ("history-summary", "tip")] {
+        action(&mut state, "collapse-commit", pane, id);
+        assert!(state.page == Page::Detail);
+    }
+    let collapsed = action(&mut state, "collapse-commit", "history-summary", "middle");
+    assert!(collapsed.services.is_empty());
+    let raw = collapsed.surface.as_ref().unwrap().panel.as_ref().unwrap();
+    assert!(raw.list_snapshots["history"].retain_rows);
+    assert!(rows(raw, "history").is_empty(), "reuse the hidden list instead of retransmitting it");
+    let collapsed = resolve(collapsed, &mut cache);
+    collapsed.validate().unwrap();
+    assert_eq!(collapsed.focus.as_deref(), Some("history"));
+    assert_eq!(state.selected["history"], "middle");
+    assert!(rows(&collapsed, "history").iter().eq(rows(&initial, "history").iter()));
+    assert!(!collapsed.panes.iter().any(|pane| pane.id == "history-summary" || pane.id == "files"));
+    // A repeated action and the in-flight preview both leave the list open and selected.
+    action(&mut state, "collapse-commit", "history-summary", "middle");
+    let late = response(&mut state, token, Reply::CommitPreview {
+        detail: CommitDetail { commit: commit("middle", &["root"]), parent: 0, files: vec![] },
+        diff: None, diff_error: None,
+    });
+    assert!(late.services.is_empty());
+    assert!(state.page == Page::History);
+    assert_eq!(state.focus, "history");
+    assert_eq!(state.selected["history"], "middle");
+}
+
+/// Double clicking during page prefetch keeps the useful suffix without reopening the detail.
+#[test]
+fn summary_double_click_during_page_prefetch_keeps_history_closed() {
+    let mut state = state(vec![commit("edge", &["root"])], true);
+    let opened = action(&mut state, "open-commit", "history", "edge");
+    action(&mut state, "collapse-commit", "history-summary", "edge");
+    let late = response(&mut state, opened.services[0].token, Reply::HistoryPreview {
+        commits: Some(vec![commit("root", &[])]), more: false, history_error: None,
+        detail: CommitDetail { commit: commit("edge", &["root"]), parent: 0, files: vec![] },
+        diff: None, diff_error: None,
+    });
+    assert!(late.services.is_empty());
+    assert!(state.page == Page::History);
+    assert_eq!(state.history.len(), 2);
+    assert_eq!(state.selected["history"], "edge");
+    assert_eq!(late.surface.unwrap().panel.unwrap().focus.as_deref(), Some("history"));
+}
+
 /// Near-page-end expansion fetches ahead for missing footer rows, without reading when all three exist.
 #[test]
 fn expansion_prefetches_for_each_incomplete_three_row_footer() {

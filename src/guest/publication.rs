@@ -41,7 +41,8 @@ impl State {
     pub(super) fn publish_row_states(&mut self, ui_state: BTreeMap<String, Value>) -> Output {
         let changes = self.work_tree.take_delta();
         let enabled = !self.recovery_required && !self.selections.is_empty() && !self.draft.trim().is_empty();
-        let buttons = BTreeMap::from([("button:commit-buttons/0".into(), enabled), ("button:commit-buttons/1".into(), enabled)]);
+        let push_enabled=enabled && self.snapshot.as_ref().is_none_or(|snapshot|snapshot.merge.is_none());
+        let buttons = BTreeMap::from([("button:commit-buttons/0".into(), enabled), ("button:commit-buttons/1".into(), push_enabled)]);
         let (_, publisher) = self.publication.as_mut().expect("state-only update has a negotiated publisher");
         let mut output = publication_output(publisher.patch_row_states("work-files", self.work_tree.revision, &changes, &buttons));
         output.ui_state = ui_state;

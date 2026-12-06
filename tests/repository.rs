@@ -92,6 +92,67 @@ fn repo() -> tempfile::TempDir {
     folder
 }
 
+/// Repeated preview reads must honor clean filters without waking the repository watcher.
+#[test]
+fn working_preview_filters_without_writing_repository_objects() {
+    use nanobug_git_plugin::protocol::DiffSource;
+    let folder = repo();
+    let root = folder.path();
+    git(root, &["config", "filter.trim.clean", "git stripspace"]);
+    git(root, &["config", "filter.policy.clean", "git show HEAD:policy && git stripspace"]);
+    git(root, &["config", "filter.policy.required", "true"]);
+    std::fs::write(root.join(".gitattributes"), "* text eol=lf\n*.filtered filter=trim\n*.policy filter=policy\n").unwrap();
+    std::fs::write(root.join("policy"), "policy\n").unwrap();
+    std::fs::write(root.join("a.txt"), "initial\n").unwrap();
+    std::fs::write(root.join("existing.txt"), "existing\n").unwrap();
+    git(root, &["add", "."]);
+    git(root, &["commit", "-m", "initial"]);
+    std::fs::write(root.join("a.txt"), "changed\r\n").unwrap();
+    std::fs::write(root.join("b.filtered"), "\r\nnew payload \t\r\n\r\n").unwrap();
+    std::fs::write(root.join("c.policy"), "\r\nbody \t\r\n\r\n").unwrap();
+    fn objects(dir: &Path) -> Vec<(std::path::PathBuf, u64, std::time::SystemTime)> {
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            entries.push((entry.path(), metadata.len(), metadata.modified().unwrap()));
+            if metadata.is_dir() { entries.extend(objects(&entry.path())); }
+        }
+        entries.sort();
+        entries
+    }
+    let before = objects(&root.join(".git/objects"));
+    for _ in 0..2 {
+        for (path, expected) in [("a.txt", "changed\n"), ("b.filtered", "new payload\n"), ("existing.txt", "existing\n"), ("c.policy", "policy\nbody\n")] {
+            let Reply::Diff { diff } = request(root, Operation::Diff {
+                source: DiffSource::Unstaged, path: path.into(),
+            }).result.unwrap() else { panic!("working diff"); };
+            assert_eq!(diff.new.text, expected, "clean policy for {path}");
+            assert_eq!(objects(&root.join(".git/objects")), before,
+                "preview must not add or touch repository objects");
+        }
+    }
+    assert_eq!(std::fs::read(root.join("a.txt")).unwrap(), b"changed\r\n");
+    assert_eq!(git(root, &["show", ":a.txt"]), "initial");
+}
+
+/// Reject a filter that changes its result between hashing and the isolated write.
+#[test]
+fn unstable_clean_filter_is_rejected_instead_of_publishing_wrong_diff() {
+    use nanobug_git_plugin::protocol::DiffSource;
+    let folder=repo();let root=folder.path();let state=tempfile::tempdir().unwrap();
+    std::fs::write(root.join("a.txt"),"existing\n").unwrap();git(root,&["add","."]);git(root,&["commit","-m","base"]);
+    let marker=state.path().join("marker").to_string_lossy().replace('\\',"/").replace('\'',"'\\''");
+    git(root,&["config","filter.unstable.clean",&format!("if [ -f '{marker}' ]; then git show HEAD:a.txt; else touch '{marker}'; git stripspace; fi")]);
+    git(root,&["config","filter.unstable.required","true"]);
+    std::fs::write(root.join(".gitattributes"),"a.txt filter=unstable\n").unwrap();
+    std::fs::write(root.join("a.txt"),"new content\n").unwrap();
+    let error=request(root,Operation::Diff{source:DiffSource::Unstaged,path:"a.txt".into()}).result.unwrap_err();
+    assert!(error.message.contains("不同结果"));
+    assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(),"new content\n");
+    assert_eq!(git(root,&["show",":a.txt"]),"existing");
+}
+
 /// A single initial read returns current or selected history and handles an unborn branch quietly.
 #[test]
 fn bundled_browse_returns_snapshot_and_selected_history_without_checkout() {
@@ -169,7 +230,7 @@ fn bundled_commit_preview_loads_first_or_preferred_changed_file() {
     assert!(git(folder.path(), &["status", "--porcelain"]).is_empty());
 }
 
-/// Page and binary-preview failures are independent; empty commits need no automatic comparison.
+/// History failure leaves binary metadata available; empty commits need no automatic comparison.
 #[test]
 fn bundled_history_preview_preserves_detail_on_independent_read_failures() {
     let folder = repo();
@@ -183,8 +244,8 @@ fn bundled_history_preview_preserves_detail_on_independent_read_failures() {
     assert!(commits.is_none());
     assert!(history_error.is_some());
     assert_eq!(detail.files[0].path, "binary.bin");
-    assert!(diff.is_none());
-    assert!(diff_error.is_some());
+    assert!(diff.unwrap().new.binary.is_some());
+    assert!(diff_error.is_none());
     let Reply::HistoryPreview { commits, more, history_error, detail, .. } = request(folder.path(),
         Operation::HistoryPreview { reference: commit.clone(), skip: 0, limit: 10,
             commit, parent: 0, path: None }).result.unwrap() else { panic!("history preview"); };
@@ -334,7 +395,9 @@ fn historical_diffs_keep_root_and_selected_merge_parent_semantics() {
     assert_ne!(first.version, second.version);
     assert!(read("HEAD", 2, "example.txt").is_err());
     assert!(read("missing-reference", 0, "example.txt").is_err());
-    assert!(read(&root, 0, "binary.bin").is_err());
+    let Reply::Diff { diff: binary } = read(&root, 0, "binary.bin").unwrap() else { panic!("binary metadata"); };
+    assert!(binary.new.binary.is_some());
+    assert!(binary.new.text.is_empty());
     for reference in ["main..main", "^main"] {
         assert!(
             request(
@@ -756,7 +819,7 @@ fn whole_binary_files_commit_without_requiring_a_text_diff() {
 }
 
 #[test]
-fn oversized_refresh_retains_the_successful_commit_identity() {
+fn large_refresh_retains_the_snapshot_and_successful_commit_identity() {
     use nanobug_git_plugin::protocol::{DiffSource, Selection};
     let folder = repo();
     let root = folder.path();
@@ -785,13 +848,8 @@ fn oversized_refresh_retains_the_successful_commit_identity() {
         .write_all(input.as_bytes())
         .unwrap();
     assert!(child.wait().unwrap().success());
-    assert!(
-        request(root, Operation::Snapshot)
-            .result
-            .unwrap_err()
-            .message
-            .contains("传输上限")
-    );
+    let Reply::Snapshot { snapshot } = request(root, Operation::Snapshot).result.unwrap() else { panic!("full snapshot"); };
+    assert_eq!(snapshot.references.len(), 1001);
     std::fs::write(root.join("a.txt"), "selected\n").unwrap();
     let Reply::Diff { diff } = request(
         root,
@@ -804,9 +862,9 @@ fn oversized_refresh_retains_the_successful_commit_identity() {
     .unwrap() else {
         panic!("diff")
     };
-    let Reply::Completed {
+    let Reply::Updated {
         commit: Some(commit),
-        refresh_error,
+        snapshot,
         recovery_required,
         ..
     } = request(
@@ -825,10 +883,10 @@ fn oversized_refresh_retains_the_successful_commit_identity() {
     .result
     .unwrap()
     else {
-        panic!("known completed write")
+        panic!("known completed write with full refresh")
     };
     assert!(!recovery_required);
-    assert!(refresh_error.contains("传输上限"));
+    assert_eq!(snapshot.references.len(), 1001);
     assert_eq!(git(root, &["rev-parse", "HEAD"]), commit);
     assert_eq!(git(root, &["rev-list", "--count", "HEAD"]), "2");
     assert_eq!(git(root, &["show", "HEAD:a.txt"]), "selected");
@@ -861,6 +919,7 @@ fn a_same_commit_external_checkout_cannot_redirect_the_pending_merge() {
             expected_head: head.clone(),
         },
         expected: Some(RepositoryVersion {
+            target: None,
             head: Some(head.clone()),
             branch: Some("main".into()),
         }),

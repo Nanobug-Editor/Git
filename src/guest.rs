@@ -3,9 +3,18 @@
 mod view;
 mod graph;
 mod history_switch;
+mod range;
+mod revision_tree;
+mod links;
+mod local_compare;
+mod media;
 mod refs;
 mod work;
 mod branches;
+mod rewrite;
+mod worktree;
+mod preservation;
+mod menus;
 mod merge;
 mod localization;
 mod persistence;
@@ -28,7 +37,7 @@ pub fn handle(input: Input) -> Output {
 
 /// Right-hand content is independent from the actual checked-out branch.
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-enum Page { #[default] References, History, Detail, Work, Merge }
+enum Page { #[default] References, History, Detail, Work, Merge, Revision, Local }
 
 /// A pending helper result carries the view request epoch that created it.
 struct Pending {
@@ -72,6 +81,8 @@ impl HistoryFile {
 
 /// A short native text form for branch names and explicit push destinations.
 struct Prompt { title: String, text: String, operation: Value, field: String, id: u64 }
+/// Transient reviews are excluded from durable state and cannot auto-execute after restart.
+struct Review {title:String,lines:Vec<String>,operation:Value}
 
 /// Detached detail documents wait for the next data callback's destruction budget.
 /// The accepted history itself remains visible and reusable during branch reads.
@@ -82,6 +93,7 @@ struct RetiredHistory {
 
 /// Drafts remain host-owned; an explicit checkpoint persists safe browsing data and navigation.
 struct State {
+    file_operations:Vec<nanobug_plugin_sdk::FileOperation>,
     /// Negotiated single publication backend, separate from durable business and navigation state.
     publication: Option<(u64, nanobug_plugin_sdk::panel::PanelPublisher)>,
     /// Host-acknowledged durable UI support; legacy hosts retain the previous close behavior.
@@ -146,6 +158,9 @@ struct State {
     history_publish_ready: bool,
     history_more: bool,
     history_ref: String,
+    /// A temporary directional comparison parks its original history only on a data callback.
+    range: Option<range::Page>,
+    revision_tree: Option<revision_tree::Browser>,
     /// Immutable first-page tip prevents moving branch names from shifting subsequent pages.
     history_tip: Option<String>,
     detail: Option<CommitDetail>,
@@ -156,6 +171,19 @@ struct State {
     /// Valid directory IDs for the current detail; stale folds from other commits stay off the wire.
     files_directories: BTreeSet<String>,
     diff: Option<FileDiff>,
+    bound_paths:BTreeMap<String,u64>,
+    local_compare:Option<local_compare::Comparison>,
+    /// Setting-derived choice; every operation captures its strategy before leaving the menu.
+    preserve_strategy:String,
+    update_rebase:bool,
+    review:Option<Review>,
+    rewrite:Option<rewrite::Editor>,
+    /// A rewritten selection may lie beyond the first page; locate it with bounded page reads.
+    rewritten_selection:Option<String>,
+    worktree_form:Option<Value>,
+    worktree_form_revision:u64,
+    worktree_parent:String,
+    last_worktree:Option<String>,
     /// Latest actual historical file selection; directory movement retains this preview target.
     history_file: Option<HistoryFile>,
     /// Latest working-file cursor; rapid movement coalesces behind one outstanding preview.
@@ -168,12 +196,17 @@ struct State {
     published_documents: BTreeMap<String, (String, u64)>,
     draft: String,
     menu: Option<Menu>,
+    /// Captured successful deletion, retained while this plugin session lives; objects also have recovery refs.
+    last_deleted: Option<Value>,
+    /// Fixed invocation metadata survives unrelated list publications, never a new open.
+    context_menu: Option<panel::ContextMenu>,
+    menu_sequence: u64,
     /// Host-bound cursor and visual range captured when an action menu opens.
     menu_context: Value,
     next_token: u32,
     epoch: u64,
     pending: BTreeMap<u32, Pending>,
-    /// Retain one repair request while an existing read or explicit write is outstanding.
+    /// Coalesce disk invalidations until a user gesture or its live service chain can requery.
     disk_refresh: bool,
     /// Persistent selections are separate from the native cursor and Visual mode.
     selections: BTreeMap<String, Selection>,
@@ -195,6 +228,8 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
+            last_deleted:None, range:None, revision_tree:None,
+            worktree_form:None,worktree_form_revision:0,worktree_parent:String::new(),last_worktree:None,
             publication: None,
             persistent_ui: false, persisted_navigation: None, persisted_diff: None, persisted_repository: None, persist_data: false, cached_mutable: false,
             snapshot_fingerprint: String::new(),
@@ -208,12 +243,12 @@ impl Default for State {
             history_graph_overflow: false,
             history_revision: 0, published_history_revision: None, history_publish_ready: true,
             history_more: false, history_ref: String::new(), history_tip: None, detail: None,
-            files_revision: 1, published_files_revision: None, files_directories: BTreeSet::new(), diff: None, history_file: None, work_file: None,
+            files_revision: 1, published_files_revision: None, files_directories: BTreeSet::new(), diff: None, bound_paths:BTreeMap::new(),local_compare:None,preserve_strategy:"shelve".into(),update_rebase:false,review:None,rewrite:None,rewritten_selection:None,history_file: None, work_file: None,
             work_tree: work::Tree::default(),
             message: String::new(), notice: None, notice_revision: 0, published_documents: BTreeMap::new(), draft: String::new(),
-            menu: None, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), disk_refresh: false,
+            menu: None, context_menu: None, menu_sequence: 0, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), disk_refresh: false,
             selections: BTreeMap::new(), draft_edit: None,
-            draft_revision: 0, prompt: None, open_file: None, merge_file: None,
+            draft_revision: 0, prompt: None, open_file: None, merge_file: None,file_operations:vec![],
             merge_revision: 0, merge_native_revision: 0, merge_expected_revision: None, merge_block: 0,
             merge_reveal: 0,
             recovery_required: false,
@@ -234,6 +269,8 @@ impl State {
             input.ui_state.take().and_then(|saved| self.restore_checkpoint(saved.values))
         } else { None };
         self.configure_publication(input.ui.as_ref());
+        self.preserve_strategy=if input.settings.get("shelve-local-changes").and_then(Value::as_bool).unwrap_or(true){"shelve"}else{"stash"}.into();
+        self.update_rebase=input.settings.get("update-with-rebase").and_then(Value::as_bool).unwrap_or(false);
         if let PluginEvent::UiPublication { notice } = &input.event {
             return self.receive_publication(notice);
         }
@@ -242,15 +279,36 @@ impl State {
         self.message.clear();
         self.draft = input.draft.clone();
         let mut operation = None;
+        // Passive file/layout notifications carry no native-tool authority. A known successful
+        // reply can continue its original user chain; rejected or unrelated replies cannot.
+        let mut can_refresh = matches!(input.event, PluginEvent::Command { .. } | PluginEvent::Ui { .. });
         match &input.event {
-            PluginEvent::FilesChanged { .. } => self.disk_refresh = true,
+            PluginEvent::FilesChanged { batch } => {
+                // Object creation/freshening alone does not change refs, index or working files.
+                // In particular a failing external clean filter must not restart its own preview.
+                self.disk_refresh |= batch.rescan || batch.changes.iter().any(|change| {
+                    // The WASM guest parses POSIX paths even when the host sends Windows paths.
+                    let path = change.path.to_string_lossy().replace('\\', "/");
+                    path != ".git/objects" && !path.starts_with(".git/objects/")
+                });
+            }
             PluginEvent::Command { .. } => {
                 self.open_file = None;
                 self.opened = !self.opened;
-                if self.opened && self.page == Page::Work {
+                if self.opened && self.next_document_binding().is_some(){
+                    operation=self.next_document_binding();
+                }else if self.opened && self.page==Page::Local {
+                    operation=self.local_compare.as_ref().map(|comparison|json!({"kind":"compare_local","revision":comparison.revision}));
+                }else if self.opened && self.page == Page::Work {
                     operation = Some(self.work_preview_operation());
                 } else if self.opened && self.history_switch.is_some() {
                     operation = Some(self.history_switch_operation());
+                } else if self.opened && self.page == Page::Detail && self.diff.is_none() {
+                    // Closing may retire an in-flight preview; resume only the missing detail data.
+                    let commit = self.detail.as_ref().map(|detail| &detail.commit.oid).or_else(|| self.selected.get("history"));
+                    operation = commit.map(|commit| json!({"kind":"commit_preview","commit":commit,
+                        "parent":self.detail.as_ref().map_or(0, |detail| detail.parent),
+                        "path":self.history_file.as_ref().map(|file| &file.path)}));
                 } else if self.opened && (!self.persistent_ui || self.snapshot.is_none()) {
                     operation = Some(self.refresh_operation());
                 } else if self.opened {
@@ -259,13 +317,26 @@ impl State {
                         "tip":self.history_tip,"limit":self.history.len().max(200)}));
                 }
             }
-            PluginEvent::Ui { action, argument } => operation = self.action(action, argument),
+            PluginEvent::Ui { action, argument } => {
+                operation = self.action(action, argument);
+                // A live watched snapshot is already current; section entry needs only its first diff.
+                // Restored/invalidated metadata and legacy hosts still request a complete refresh.
+                if action == "section" && self.snapshot.is_some() && !self.cached_mutable && !self.disk_refresh
+                    && input.file_changes_contract.as_deref() == Some(nanobug_plugin_sdk::files::CONTRACT)
+                    && operation.as_ref().is_some_and(|operation| operation["kind"] == "work_preview")
+                {
+                    operation = self.next_work_preview();
+                }
+            }
             PluginEvent::ServiceResult { result } => {
                 if let Some(pending) = self.pending.remove(&result.token) {
+                    can_refresh = result.value.is_ok();
                     let current_preview = pending.history_file.as_ref().is_none_or(|file|
                         self.opened && self.page == Page::Detail && self.history_file.as_ref() == Some(file))
                         && pending.work_file.as_ref().is_none_or(|file|
-                            self.opened && self.page == Page::Work && self.work_file.as_ref() == Some(file));
+                            self.opened && self.page == Page::Work && self.work_file.as_ref() == Some(file))
+                        && (pending.operation["source"]["kind"]!="local" || self.opened && self.page==Page::Local && self.local_compare.as_ref().is_some_and(|comparison|
+                            pending.operation["source"]["revision"]==comparison.revision && pending.operation["path"].as_str()==comparison.selected.as_deref()));
                     if (pending.epoch == self.epoch && current_preview) || work::is_write(&pending.operation) {
                         self.history_publish_ready = true;
                         operation = self.receive(&pending.operation, &result.value, pending.editor_revision);
@@ -273,7 +344,6 @@ impl State {
                             self.cancel_history_switch();
                         }
                     }
-                    // Passive replies only publish data. Further reads belong to user navigation.
                 }
             }
             PluginEvent::SettingsChanged => {
@@ -281,11 +351,12 @@ impl State {
             }
             _ => {}
         }
-        if self.disk_refresh && self.opened && self.pending.is_empty() && operation.is_none() {
+        if can_refresh && self.disk_refresh && self.opened && self.pending.is_empty() && operation.is_none() {
             // Fixed historical comparisons and editable merge results retain their captured content.
             operation = Some(if self.merge_file.is_some() || self.page == Page::Detail {
                 json!({"kind":"snapshot"})
-            } else { self.refresh_operation() });
+            } else if self.page==Page::Local {json!({"kind":"compare_local","revision":self.local_compare.as_ref().map(|comparison|&comparison.revision)})}
+            else { self.refresh_operation() });
             self.disk_refresh = false;
         }
         if operation.is_some() && matches!(&input.event, PluginEvent::ServiceResult { .. }) {
@@ -293,7 +364,9 @@ impl State {
             self.publish_message();
             self.message.clear();
         }
-        let services: Vec<ServiceRequest> = operation.into_iter().filter_map(|operation| {
+        let services: Vec<ServiceRequest> = operation.into_iter().filter_map(|mut operation| {
+            // Menu plans keep their original write context through forms and delayed callbacks.
+            let expected = operation.as_object_mut().and_then(|value| value.remove("_expected"));
             if self.cached_mutable && work::is_write(&operation) {
                 self.message = "已恢复上次浏览状态；请先按 r 刷新仓库，再执行写操作。".into();
                 return None;
@@ -326,16 +399,32 @@ impl State {
             let token = self.next_token;
             self.next_token = self.next_token.wrapping_add(1).max(1);
             let editor_revision = matches!(operation.get("kind").and_then(Value::as_str), Some("transform_merge" | "save_merge_file")).then_some(self.merge_native_revision);
-            self.pending.insert(token, Pending { epoch: self.epoch, operation: operation.clone(), editor_revision, work_file, history_file });
+            let mut pending_operation=operation.clone();
+            if pending_operation.get("previous_draft").is_none(){pending_operation["previous_draft"]=json!(self.draft);}
+            if let Some(expected)=&expected {pending_operation["_expected"]=expected.clone();}
+            self.pending.insert(token, Pending { epoch: self.epoch, operation: pending_operation, editor_revision, work_file, history_file });
+            // Menu identity belongs to the pending UI request, never the strict helper protocol.
+            if let Some(fields) = operation.as_object_mut() { fields.remove("menu_id"); }
+            if operation["kind"]=="bind_document" {
+                return Some(ServiceRequest{token,operation:Service::BindProjectDocument{path:operation["path"].as_str().unwrap_or("").into()}});
+            }
+            if operation["kind"]=="workspace_choose"||operation["kind"]=="workspace_open"{
+                let request=if operation["kind"]=="workspace_choose"{nanobug_plugin_sdk::WorkspaceRequest::ChooseDirectory{initial:operation["path"].as_str().map(str::to_owned)}}else{nanobug_plugin_sdk::WorkspaceRequest::OpenProject{path:operation["path"].as_str().unwrap_or("").into()}};
+                return Some(ServiceRequest{token,operation:Service::Workspace{request}});
+            }
             // Loading keeps the content geometry stable; completed feedback uses a passive toast.
             self.message.clear();
-            Some(ServiceRequest {
-                token,
-                operation: Service::RunToolInput {
-                    tool: "git-helper".into(), args: vec![],
-                    stdin: json!({"git_path":path,"expected":if work::is_write(&operation) { self.snapshot.as_ref().map(|snapshot| json!({"head":snapshot.head,"branch":snapshot.branch})) } else { None },"operation":operation}).to_string(),
-                },
-            })
+            let expected=if work::is_write(&operation) || operation["kind"]=="reset_review" {expected.or_else(||self.snapshot.as_ref().map(|snapshot|
+                json!({"head":snapshot.head,"branch":snapshot.branch})))}else{None};
+            let save_first=matches!(operation["kind"].as_str(),Some("checkout"|"checkout_remote"|"checkout_revision"|"create_reference"|"rename_reference"|"delete_reference"|"restore_reference"|"smart"|"restore_preserved"|"start_merge"|"finish_merge"|"abort_merge"|"rebase"|"checkout_rebase"|"continue_operation"|"commit_replay"|"update"|"push_exact"|"reset_review"|"reset"|"amend_paused_review"|"amend_paused"|"undo_commit"|"replay"|"rewrite"|"fixup"|"resume_fixup"|"create_worktree"));
+            let operation=if save_first {json!({"kind":"execute_plan","plan":{
+                "id":format!("{}-{token}",input.ui.as_ref().map_or(0,|grant|grant.session)),
+                "expected":expected,"operation":operation}})}else{operation};
+            let stdin=json!({"git_path":path,"expected":if save_first {None}else{expected},"operation":operation}).to_string();
+            Some(ServiceRequest {token,operation:if save_first {
+                Service::RunRepositoryTool {root:self.snapshot.as_ref().map_or(String::new(),|snapshot|snapshot.root.clone()),
+                    tool:"git-helper".into(),args:vec![],stdin,operation_id_field:"/operation/plan/id".into()}
+            }else{Service::RunToolInput {tool:"git-helper".into(),args:vec![],stdin}}})
         }).collect();
         let ui_state = self.checkpoint_patch();
         if state_only && self.message.is_empty() && services.is_empty() {
@@ -364,6 +453,7 @@ impl State {
         };
         if panel.closed && !self.persistent_ui {
             self.references.close();
+            if let Some(tree)=&mut self.revision_tree {tree.published=None;}
             self.published_history_revision = None;
             self.published_files_revision = None;
             self.work_tree.published = None;
@@ -371,6 +461,10 @@ impl State {
             self.history_publish_ready = false;
         }
         self.references.acknowledge(&panel.list_snapshots);
+        if let Some(comparison)=&mut self.local_compare {if panel.list_snapshots.get("local-files").is_some_and(|snapshot|!snapshot.retain_rows){comparison.published=Some(comparison.version);}}
+        if let Some(tree)=&mut self.revision_tree {
+            if panel.list_snapshots.get("revision-tree").is_some_and(|snapshot|!snapshot.retain_rows) {tree.published=Some(tree.version);}
+        }
         if panel.list_snapshots.get("work-files").is_some_and(|snapshot| !snapshot.retain_rows) {
             self.work_tree.published = Some(self.work_tree.revision);
         }
@@ -389,9 +483,10 @@ impl State {
         };
         localization::panel(&mut panel, input.viewport.and_then(|viewport| viewport.appearance).map(|appearance| appearance.language).unwrap_or(nanobug_plugin_sdk::canvas::Language::SimplifiedChinese));
         let mut output = Output {
+            file_operations:std::mem::take(&mut self.file_operations),
             file_subscriptions: (input.file_changes_contract.as_deref() == Some(nanobug_plugin_sdk::files::CONTRACT)).then(|| {
                 if self.opened { vec![nanobug_plugin_sdk::files::Watch {
-                    path: ".".into(), recursive: true, kinds: vec![], exclude: vec![],
+                    path: ".".into(), recursive: true, kinds: vec![], exclude: vec![".git/objects".into()],
                 }] } else { vec![] }
             }),
             surface: Some(GridSurface { title: "Git".into(), panel: Some(panel), ..Default::default() }),
@@ -443,6 +538,7 @@ impl State {
     fn refresh_operation(&self) -> Value {
         if self.page == Page::Work { return self.work_preview_operation(); }
         if self.history_switch.is_some() { return self.history_switch_operation(); }
+        if self.page == Page::History { return json!({"kind":"check","snapshot_fingerprint":self.snapshot_fingerprint,"reference":self.history_ref,"tip":self.history.first().map(|commit|&commit.oid),"limit":HISTORY_PAGE_SIZE}); }
         self.diff.as_ref().map_or_else(|| if self.page == Page::References {
             json!({"kind":"browse","reference":self.selected.get("local"),"limit":200})
         } else { json!({"kind":"snapshot"}) }, |diff| json!({"kind":"refresh","source":diff.source,"path":diff.path}))
@@ -450,6 +546,14 @@ impl State {
 
     /// Reference movement selects only; historical file movement previews and Enter moves inward.
     fn action(&mut self, action: &str, argument: &Value) -> Option<Value> {
+        if self.worktree_form.is_some()&&action=="escape"{self.worktree_form=None;let section=self.section.clone();self.focus(&section);return None;}
+        if action.starts_with("worktree-"){return self.worktree_action(action,argument);}
+        if self.rewrite.is_some()&&action=="escape"{self.rewrite=None;self.focus("history");return None;}
+        if action.starts_with("rewrite-"){return self.rewrite_action(action,argument);}
+        if self.review.is_some()&&action=="escape"{self.review=None;let section=self.section.clone();self.focus(&section);return None;}
+        if matches!(action, "context-command" | "close-context-menu") {
+            return self.context_action(action, argument);
+        }
         let pane = argument.get("pane").and_then(Value::as_str).unwrap_or("");
         let row = argument.get("id").or_else(|| argument.get("selected")).and_then(Value::as_str)
             .or_else(|| self.selected.get(pane).map(String::as_str)).unwrap_or("").to_owned();
@@ -513,6 +617,8 @@ impl State {
                     return self.next_history_operation();
                 }
             }
+            "collapse-commit" if self.page == Page::Detail && pane == "history-summary"
+                && self.selected.get("history") == Some(&row) => self.return_to_history(),
             "open-commit" if !row.is_empty() => {
                 // Retained rows belong to the last accepted branch until reconciliation completes.
                 if self.history_switch.is_some() || self.history_position(&row).is_none() { return None; }
@@ -556,25 +662,61 @@ impl State {
                     return Some(operation);
                 }
             }
-            "menu" => { self.menu_context = argument.clone(); self.menu(pane, &row); }
+            "menu" => {
+                self.context_menu = None;
+                self.menu = None;
+                if !self.open_context_menu(pane, &row, argument) {
+                    self.menu_context = argument.clone(); self.menu(pane, &row);
+                }
+                if let Some(menu)=&self.context_menu {
+                    let mut references=BTreeSet::new();
+                    if let Some(name)=menu.target["reference"]["name"].as_str(){references.insert(name.to_owned());}
+                    for level in menu.tree.levels.values(){for entry in &level.items{
+                        if let panel::MenuKind::Action{argument,..}=&entry.kind
+                            && let Some(name)=argument["target"]["reference"]["name"].as_str(){references.insert(name.to_owned());}
+                    }}
+                    return Some(json!({"kind":"menu_eligibility","head":menu.target["head"].as_str().unwrap_or(""),"commits":menu.target["commits"],"references":references,"menu_id":menu.id}));
+                }
+            }
             "close-menu" => self.menu = None,
+            "close" => {
+                self.context_menu = None;
+                // Dismiss without unwinding the page, selection, documents or durable checkpoint.
+                if let Some(focus) = argument.get("focus").and_then(Value::as_str).filter(|focus| !focus.is_empty()) {
+                    if self.focus != focus { self.focus(focus); }
+                }
+                self.opened = false;
+            }
             "refresh" => {
                 self.menu = None;
                 return Some(self.refresh_operation());
             }
+            "range-swap" => return self.swap_range(),
+            "local-select"|"local-open" => return self.local_compare_action(action,&row),
+            "range-return" => return self.return_range(),
+            "revision-select" | "revision-open" => return self.revision_action(action,&row),
             "escape" => {
+                if self.context_menu.take().is_some() { return None; }
                 if self.menu.take().is_some() { return None; }
                 if self.prompt.take().is_some() { return None; }
+                if self.page==Page::Local {if ["new","old"].contains(&self.focus.as_str()){self.focus("local-files");return None;}else{return self.return_local_compare();}}
+                if self.page==Page::Revision {
+                    if self.focus=="revision-preview" {self.focus("revision-tree");}else{self.page=self.revision_tree.as_ref().map_or(Page::History,|tree|tree.origin);self.focus("history");}
+                    return None;
+                }
+                if self.page==Page::History && self.range.is_some() {return self.return_range();}
                 let focus = argument.get("focus").and_then(Value::as_str).unwrap_or(&self.focus);
                 match self.page {
                     Page::Work if ["new", "old"].contains(&focus) => self.focus("work-files"),
                     Page::Work if focus != "commit" => self.focus("commit"),
                     Page::Detail if ["new", "old"].contains(&focus) => self.focus("files"),
-                    Page::Detail => { self.page = Page::History; self.history_file = None; self.focus("history"); }
+                    Page::Detail => self.return_to_history(),
                     Page::History if focus != self.section => { let section = self.section.clone(); self.focus(&section); }
-                    _ => self.opened = false,
+                    // At the navigation root Escape stays in Git; q owns panel dismissal.
+                    _ => {}
                 }
             }
+            "comparison-file-plan"=>return Some(argument["operation"].clone()),
             "open-actual-file" => {
                 if let Some(diff) = &self.diff {
                     let path = self.snapshot.as_ref().map(|snapshot| format!("{}/{}", snapshot.root.trim_end_matches(['/', '\\']), diff.path)).unwrap_or_else(|| diff.path.clone());
@@ -583,7 +725,8 @@ impl State {
                 }
             }
             _ => {
-                if action.starts_with("branch-") || action.starts_with("remote-") || action.starts_with("prompt-") { return self.branch_action(action, argument); }
+                if action.starts_with("preserve-"){return self.preservation_action(action,argument);}
+                if action.starts_with("branch-") || action.starts_with("remote-") || action.starts_with("prompt-") || action.starts_with("review-") { return self.branch_action(action, argument); }
                 if action.starts_with("merge-") { return self.merge_action(action, argument); }
                 return self.work_action(action, argument, pane, &row);
             }
@@ -593,6 +736,14 @@ impl State {
 
     /// Decode only complete, successful transport replies; never present truncated JSON as data.
     fn receive(&mut self, operation: &Value, value: &Result<Value, String>, editor_revision: Option<u64>) -> Option<Value> {
+        if operation["kind"]=="workspace_choose"||operation["kind"]=="workspace_open"{
+            match value{Ok(value)=>{if operation["kind"]=="workspace_choose"{if let Some(path)=value["path"].as_str(){if let Some(form)=&mut self.worktree_form{form["parent"]=path.into();self.worktree_form_revision+=1;self.worktree_parent=path.into();self.focus("worktree-parent");}}}},Err(error)=>{self.message=format!("{error}；已创建的工作树不会删除，可在菜单中重新打开。");}}return None;
+        }
+        if operation["kind"]=="bind_document" {
+            match value {Ok(value)=>{if let Some(handle)=value["handle"].as_u64(){self.bound_paths.insert(operation["path"].as_str().unwrap_or("").into(),handle);}},Err(error)=>self.message=error.clone()}
+            if self.opened && self.cached_mutable {return Some(json!({"kind":"check","snapshot_fingerprint":self.snapshot_fingerprint,"reference":self.history_ref,"tip":self.history_tip,"limit":self.history.len().max(200)}));}
+            return None;
+        }
         let reply = value.as_ref().map_err(Clone::clone).and_then(|value| {
             if value.get("code").and_then(Value::as_i64) != Some(0) || value.get("truncated").and_then(Value::as_bool) != Some(false) {
                 return Err(format!("Git helper 执行失败或输出超限：{}", value.get("stderr").and_then(Value::as_str).unwrap_or("未收到完整结果")));
@@ -608,6 +759,49 @@ impl State {
             Ok(_) => true,
         };
         match reply {
+            Ok(Reply::MenuEligibility{disabled})=>self.receive_menu_eligibility(operation["menu_id"].as_u64().unwrap_or(0),disabled),
+            Ok(Reply::WorktreeCreated{path,message})=>{self.last_worktree=Some(path.clone());self.message=message;return Some(json!({"kind":"workspace_open","path":path}));}
+            Ok(Reply::RewritePlan{plan})=>{self.rewrite=Some(rewrite::Editor::new(plan,operation.get("_expected").cloned()));self.focus("rewrite-plan");}
+            Ok(Reply::Choices{title,choices})=>{
+                self.menu=Some(Menu{title,on_close:Some("close-menu".into()),items:choices.into_iter().map(|choice|{
+                    let mut next=json!(choice.operation);if let Some(expected)=operation.get("_expected"){next["_expected"]=expected.clone();}
+                    MenuItem{label:choice.label,action:"branch-execute".into(),argument:json!({"operation":next}),disabled:false}
+                }).collect()});
+            }
+            Ok(Reply::LocalChanges{snapshot,draft})=>{
+                let expected=operation["previous_draft"].as_str().unwrap_or(&self.draft).to_owned();
+                self.draft_edit=Some(nanobug_plugin_sdk::DraftEdit{expected:expected.clone(),text:draft.clone()});
+                if self.draft==expected{self.draft=draft;self.draft_revision+=1;}
+                self.update_snapshot(snapshot);self.section="commit".into();self.commit_expanded=true;self.page=Page::Work;self.focus("work-files");
+                return Some(self.work_preview_operation());
+            }
+            Ok(Reply::Review{title,lines,operation:review_operation})=>{
+                let mut review_operation=json!(review_operation);
+                if let Some(expected)=operation.get("_expected"){review_operation["_expected"]=expected.clone();}
+                self.review=Some(Review{title,lines,operation:review_operation});self.focus("operation-review");
+            }
+            Ok(Reply::Blocked{operation:blocked,paths,untracked,force_allowed})=>self.blocked_operation(*blocked,paths,untracked,force_allowed,operation.get("_expected").cloned()),
+            Ok(Reply::Preservations{records})=>self.preservation_records(records),
+            Ok(Reply::FilePlan{file_operation})=>{
+                self.review=Some(Review{title:"确认本地文件操作".into(),lines:vec![format!("文件：{}",operation["path"].as_str().unwrap_or("")),"将使用所比较版本的完整文件；磁盘版本变化时会拒绝。".into()],operation:json!({"kind":"host_file_plan","file_operation":file_operation})});
+                self.focus("operation-review");
+            }
+            Ok(Reply::LocalFiles{revision,files}) => return self.receive_local_files(revision,files),
+            Ok(Reply::Patch{text}) => {
+                if operation["destination"].is_string(){self.message="补丁已导出。".into();}
+                else if text.len()>120*1024 {self.message="补丁超过剪贴板菜单的 120 KiB 上限，请导出为文件。".into();}
+                else {self.menu=Some(Menu{title:"补丁已准备好".into(),on_close:Some("close-menu".into()),items:vec![MenuItem{label:"复制补丁".into(),action:"@clipboard".into(),argument:json!({"text":text}),disabled:false}]});}
+            }
+            Ok(Reply::RevisionTree{revision,path,entries,more}) => self.receive_tree(&revision,path,entries,more,operation["skip"].as_u64().unwrap_or(0) as usize),
+            Ok(Reply::Related{targets}) => {
+                if targets.is_empty(){self.message="没有可到达的关联提交。".into();}
+                else if targets.len()==1{return self.navigate_commit(targets.into_iter().next().unwrap());}
+                else {self.menu=Some(Menu{title:if operation["children"]==true{"选择子提交"}else{"选择父提交"}.into(),on_close:Some("close-menu".into()),
+                    items:targets.into_iter().map(|oid|MenuItem{label:oid.clone(),action:"branch-navigate".into(),argument:json!({"oid":oid}),disabled:false}).collect()});}
+            }
+            Ok(Reply::RevisionBlob{revision,path,mode,text,binary}) => {
+                if let Some(tree)=self.revision_tree.as_mut().filter(|tree|tree.revision==revision && tree.preview_path.as_deref()==Some(path.as_str())) {tree.text=Some((path,TextVersion{text,binary,mode,exists:true}));}
+            }
             Ok(Reply::Checked { fingerprint, snapshot, commits, more, history_error }) => {
                 if let Some(snapshot) = snapshot { self.receive_snapshot(snapshot); }
                 self.snapshot_fingerprint = fingerprint;
@@ -655,9 +849,12 @@ impl State {
             Ok(Reply::Probe { version, .. }) => self.message = version,
             Ok(Reply::History { commits, more }) => {
                 self.receive_history(operation, commits, more);
+                self.restore_range();
+                if let Some(operation)=self.locate_rewritten_selection() {return Some(operation);}
             }
             Ok(Reply::HistoryDelta { entries, commits, more }) => {
                 self.receive_history_delta(entries, commits, more);
+                if let Some(operation)=self.locate_rewritten_selection() {return Some(operation);}
             }
             Ok(Reply::HistoryDetail { commits, more, history_error, detail }) => {
                 if let Some(commits) = commits { self.receive_history(operation, commits, more); }
@@ -687,13 +884,27 @@ impl State {
                 }
                 self.diff = Some(diff); self.message.clear();
             }
-            Ok(Reply::Updated { snapshot, message, commit, recovery_required }) => {
+            Ok(Reply::Updated { snapshot, message, commit, rewritten, recovery_required }) => {
+                let changed_head=self.snapshot.as_ref().is_some_and(|old|old.head!=snapshot.head||old.branch!=snapshot.branch);
+                let refresh_history=changed_head&&snapshot.merge.is_none()&&matches!(self.page,Page::History|Page::Detail|Page::Merge);
+                let next_reference=snapshot.branch.as_ref().map(|branch|format!("refs/heads/{branch}")).or_else(||snapshot.head.clone());
+                let next_selection=self.selected.get("history").and_then(|oid|rewritten.get(oid)).cloned().or_else(||snapshot.head.clone());
+                if operation["kind"]=="delete_reference" {self.last_deleted=Some(json!({"kind":"restore_reference","reference":operation["reference"],"oid":operation["oid"]}));}
+                if operation["kind"]=="restore_reference" {self.last_deleted=None;}
                 self.recovery_required |= recovery_required;
                 if commit.is_some() { self.commit_succeeded(operation); }
-                if operation.get("kind").and_then(Value::as_str) == Some("start_merge") && snapshot.merge.is_some() { self.page = Page::Merge; self.focus("conflicts"); }
+                if matches!(operation.get("kind").and_then(Value::as_str),Some("start_merge"|"smart"|"rebase"|"checkout_rebase"|"continue_operation"|"commit_replay"|"update"|"replay"|"rewrite"|"fixup"|"resume_fixup"|"create_worktree")) && snapshot.merge.is_some() { self.page = Page::Merge; self.focus("conflicts"); }
                 if operation.get("kind").and_then(Value::as_str) == Some("finish_merge") { self.page = Page::References; self.merge_file = None; self.focus("local"); }
                 self.update_snapshot(snapshot); self.message = message;
                 if self.page == Page::Work { self.diff = None; }
+                if refresh_history && let Some(reference)=next_reference {
+                    if let Some(oid)=&next_selection {self.selected.insert("history".into(),oid.clone());}
+                    let source_focus=self.focus.clone();
+                    let operation=self.start_history(reference);
+                    if !rewritten.is_empty() {self.rewritten_selection=next_selection;}
+                    if matches!(source_focus.as_str(),"tags"|"local"|"remote"|"commit") {self.focus(&source_focus);} else {self.focus("history");}
+                    return Some(operation);
+                }
             }
             Ok(Reply::MergeFile { file }) => {
                 if editor_revision.is_none_or(|revision| revision == self.merge_native_revision) { self.receive_merge_file(file, operation); }
@@ -717,11 +928,12 @@ impl State {
             }
             Err(error) => self.message = error,
         }
-        None
+        self.next_document_binding()
     }
 
     /// Preserve a valid browsing selection while synchronizing `snapshot` with current references.
     fn receive_snapshot(&mut self, snapshot: Snapshot) {
+        self.restore_range();
         let selected_exists = self.selected.get("local").is_some_and(|selected|
             snapshot.references.iter().any(|reference| reference.kind == ReferenceKind::Local && &reference.name == selected));
         if !selected_exists {
@@ -736,12 +948,29 @@ impl State {
 
     /// Start the first page for `reference`, retaining focus unless the caller explicitly moves it.
     fn start_history(&mut self, reference: String) -> Value {
+        self.rewritten_selection=None;
         if self.history_switch.is_none() { self.history_switch = Some(self.history_ref.clone()); }
         self.history_ref = reference;
         self.retire_history();
         self.detail = None; self.diff = None; self.history_file = None;
         self.page = Page::History;
         self.history_switch_operation()
+    }
+
+    /// The rewrite limit is 1024 commits. Page at most that prefix, retaining normal 100-row
+    /// messages and incremental topology work instead of publishing one oversized first page.
+    fn locate_rewritten_selection(&mut self) -> Option<Value> {
+        let target=self.rewritten_selection.as_ref()?;
+        if self.history_position(target).is_some() {
+            let target=self.rewritten_selection.take().unwrap();
+            self.selected.insert("history".into(),target);
+            return None;
+        }
+        if !self.history_more || self.history.len()>=1100 {
+            self.rewritten_selection=None;
+            return None;
+        }
+        Some(json!({"kind":"history","reference":self.history_tip.as_ref().unwrap_or(&self.history_ref),"skip":self.history.len(),"limit":HISTORY_PAGE_SIZE}))
     }
 
     /// Detach detail values without spending an interactive call on their destructors.
@@ -753,6 +982,14 @@ impl State {
             _detail: self.detail.take(),
             _diff: self.diff.take(),
         });
+    }
+
+    /// Restore the retained list without changing its selection or starting another Git read.
+    /// Clearing the preview target prevents late file results from restoring the closed detail.
+    fn return_to_history(&mut self) {
+        self.page = Page::History;
+        self.history_file = None;
+        self.focus("history");
     }
 
     /// Preview a real changed `path`, reusing cached content or an identical in-flight read.
@@ -836,7 +1073,7 @@ impl State {
             self.history_builder = Some(graph::Builder::default());
             self.history_checkpoint_len = 0;
             self.history_cache_full = false;
-            self.history_tip = commits.first().map(|commit| commit.oid.clone());
+            self.history_tip = if self.history_ref.starts_with("range:"){Some(self.history_ref.clone())}else{commits.first().map(|commit| commit.oid.clone())};
             self.history_graph_overflow = false;
         }
         self.history_append = (self.published_history_revision == Some(self.history_revision) && !self.history.is_empty())
@@ -881,5 +1118,11 @@ impl State {
         self.menu = Some(Menu { title: "Git 操作".into(), items, on_close: Some("close-menu".into()) });
         self.work_menu(pane, _row);
         self.branch_menu(pane, _row);
+        if matches!(pane,"new"|"old"|"work-files"|"local-files") && let Some(diff)=self.diff.as_ref().filter(|diff|matches!(diff.source,DiffSource::Unstaged|DiffSource::Local{..}))
+            && let Some(menu)=self.menu.as_mut(){
+            for (delete,label,enabled) in [(false,"用对比版本恢复整个本地文件…",diff.old.exists),(true,"删除本地文件（移入回收站）…",diff.new.exists)] {
+                menu.items.push(MenuItem{label:label.into(),action:"comparison-file-plan".into(),argument:json!({"operation":{"kind":"file_plan","source":diff.source,"path":diff.path,"version":diff.version,"delete":delete}}),disabled:!enabled||diff.old.mode=="120000"||diff.new.mode=="120000"});
+            }
+        }
     }
 }

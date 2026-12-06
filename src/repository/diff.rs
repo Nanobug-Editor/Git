@@ -32,6 +32,7 @@ pub(super) fn read_detail(git: &Git, detail: &CommitDetail, path: &str) -> Resul
 fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(String, Option<String>)>) -> Result<FileDiff, Failure> {
     checked_path(git, path)?;
     let (old, new, version) = match &source {
+        DiffSource::Local{revision} => (tree(git,&git.commit(revision)?,path)?,worktree(git,path)?,fingerprint(git,path)?),
         DiffSource::History { commit, parent } => {
             let (oid, baseline) = match pair {
                 Some(pair) => pair,
@@ -60,7 +61,7 @@ fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(Strin
             fingerprint(git, path)?,
         ),
     };
-    let (rows, changes) = align(&old.text, &new.text);
+    let (rows, changes) = if old.binary.is_some()||new.binary.is_some(){(vec![],vec![])}else{align(&old.text, &new.text)};
     Ok(FileDiff {
         path: path.into(),
         source,
@@ -123,6 +124,7 @@ pub(super) fn checked_path(git: &Git, path: &str) -> Result<PathBuf, Failure> {
 /// An empty pane for versions in which the path does not exist.
 pub(super) fn absent() -> TextVersion {
     TextVersion {
+        binary:None,
         text: String::new(),
         exists: false,
         mode: "100644".into(),
@@ -205,33 +207,65 @@ pub(super) fn worktree(git: &Git, path: &str) -> Result<TextVersion, Failure> {
         .map(|value| value.mode)
         .unwrap_or_else(|_| "100644".into());
     let bytes = std::fs::read(full).map_err(|error| failure(error.to_string()))?;
-    // Apply the repository's clean filters and EOL policy, just as an ordinary Git diff does.
-    let oid = String::from_utf8(git.run(
+    let args = ["hash-object", &format!("--path={path}"), "--stdin"];
+    let expected = String::from_utf8(git.run(&args, &bytes, None)?)
+        .map_err(|_| failure("工作区对象ID无效"))?;
+    // Reusing an existing clean blob must stay read-only: hash-object -w freshens
+    // loose objects and packs even when they are only reachable through alternates.
+    let existing = git.run(&["cat-file", "--batch"], expected.as_bytes(), None)?;
+    let missing = format!("{} missing\n", expected.trim());
+    if existing != missing.as_bytes() {
+        let header_end = existing.iter().position(|byte| *byte == b'\n')
+            .ok_or_else(|| failure("Git 对象响应无效"))?;
+        let header = std::str::from_utf8(&existing[..header_end]).map_err(|_| failure("Git 对象响应无效"))?;
+        let fields: Vec<_> = header.split_whitespace().collect();
+        let length = fields.get(2).and_then(|value| value.parse::<usize>().ok());
+        if fields.first().copied()!=Some(expected.trim()) || fields.get(1) != Some(&"blob")
+            || length.is_none() || length != existing.len().checked_sub(header_end + 2) {
+            return Err(failure("Git 工作区对象不是完整 blob"));
+        }
+        return version(existing[header_end + 1..existing.len() - 1].to_vec(), &mode);
+    }
+    // Keep Git's clean filters/EOL policy, but never write preview blobs into the repository:
+    // its watcher would invalidate this preview and repeatedly request the same diff.
+    let objects = tempfile::tempdir().map_err(|error| failure(error.to_string()))?;
+    let repository_objects = super::commit::git_path(git, "objects")?;
+    let env = [
+        ("GIT_OBJECT_DIRECTORY", objects.path().to_string_lossy().into_owned()),
+        // Attributes and clean/process filters may read HEAD objects. C-style path quoting
+        // also handles Windows path separators in Git's alternate directory list.
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", serde_json::to_string(&repository_objects.to_string_lossy())
+            .map_err(|error| failure(error.to_string()))?),
+    ];
+    let oid = String::from_utf8(git.run_with_env(
         &["hash-object", "-w", &format!("--path={path}"), "--stdin"],
         &bytes,
-        None,
+        &env,
     )?)
     .map_err(|_| failure("工作区对象ID无效"))?;
+    if oid.trim() != expected.trim() {
+        return Err(failure("Git clean 过滤器对同一内容返回了不同结果，请检查过滤器配置"));
+    }
     version(
-        git.run(&["cat-file", "blob", oid.trim()], &[], None)?,
+        git.run_with_env(&["cat-file", "blob", oid.trim()], &[], &env)?,
         &mode,
     )
 }
 
 /// Validate displayable text before feeding it into the native editing model.
 pub(super) fn version(bytes: Vec<u8>, mode: &str) -> Result<TextVersion, Failure> {
-    if bytes.contains(&0) {
-        return Err(failure("二进制文件无法显示文本行差异"));
-    }
     if bytes.len() > MAX_TEXT_BYTES {
         return Err(failure("文件超过 1 MiB 的完整差异上限；未使用截断内容"));
     }
-    let text =
-        String::from_utf8(bytes).map_err(|_| failure("文件不是 UTF-8 文本，无法显示行差异"))?;
+    if bytes.contains(&0)||std::str::from_utf8(&bytes).is_err(){
+        return Ok(TextVersion{binary:Some(bytes),text:String::new(),exists:true,mode:mode.into()});
+    }
+    let text = String::from_utf8(bytes).unwrap();
     if text.lines().count() > MAX_TEXT_LINES {
         return Err(failure("文件超过 50000 行的完整差异上限；未使用截断内容"));
     }
     Ok(TextVersion {
+        binary:None,
         text,
         exists: true,
         mode: mode.into(),
