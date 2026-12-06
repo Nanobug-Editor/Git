@@ -132,7 +132,7 @@ mod tests {
         let before = git.command_count();
         let Reply::HistoryPreview { commits, more, history_error, detail, diff, diff_error } =
             expanded(&git, &commit, 1, 3, &commit, 0, None).unwrap() else { panic!("history preview"); };
-        assert_eq!(git.command_count() - before, 7, "one page, two detail reads, four blob/tree reads across workers");
+        assert_eq!(git.command_count() - before, 8, "only the page root needs parent repair; ordinary detail reuses log headers");
         assert_eq!(commits.unwrap()[0].oid, baseline);
         assert!(!more);
         assert!(history_error.is_none() && diff_error.is_none());
@@ -147,7 +147,7 @@ mod tests {
 
         let before = git.command_count();
         let Reply::CommitPreview { diff, .. } = preview(&git, &baseline, 0, None).unwrap() else { panic!("root preview"); };
-        assert_eq!(git.command_count() - before, 4, "root commits do not query an absent old version");
+        assert_eq!(git.command_count() - before, 5, "root metadata includes true parent headers but never queries an absent old version");
         assert!(!diff.unwrap().old.exists);
     }
 
@@ -168,13 +168,13 @@ mod tests {
         let before = git.command_count();
         let Reply::HistoryPreview { commits, history_error, detail, diff, diff_error, .. } =
             expanded(&git, "missing-reference", 0, 3, &commit, 0, None).unwrap() else { panic!("history preview"); };
-        assert_eq!(git.command_count() - before, 7, "both version workers and the optional page finish even on errors");
+        assert_eq!(git.command_count() - before, 7, "neither failed page nor ordinary detail needs a parent batch; both version workers finish even on errors");
         assert!(commits.is_none() && history_error.is_some());
         assert_eq!(detail.commit.oid, commit);
         assert!(diff.is_none() && diff_error.is_some());
 
         let before = git.command_count();
         assert!(expanded(&git, &commit, 0, 3, "missing-commit", 0, None).is_err());
-        assert_eq!(git.command_count() - before, 2, "the page worker is joined before returning the detail error");
+        assert_eq!(git.command_count() - before, 3, "valid page includes its parent batch and is joined before returning the detail error");
     }
 }

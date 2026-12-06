@@ -47,6 +47,8 @@ pub(super) struct Builder {
 }
 
 impl Builder {
+    /// Fixed ancestor identities still outside the loaded window, in bottom-boundary lane order.
+    pub(super) fn targets(&self)->Vec<String>{self.active.iter().map(|lane|lane.target.clone()).collect()}
     /// Reject corrupt persisted palette or lane bounds before they can index the palette array.
     pub(super) fn valid(&self) -> bool {
         self.next_color < COLORS
@@ -144,6 +146,8 @@ impl Builder {
             }
             width = width.max(active.len()).max(after.len()).max(node + 1);
             result.push(GraphRow {
+                cuts:vec![],reserved_lanes:0,
+                omitted: false, shallow:false,
                 lanes: 1,
                 node,
                 color,

@@ -6,12 +6,12 @@ use super::*;
 fn state() -> State {
     let commit = Commit { oid: "a".repeat(40), subject: "selected".into(), message: "full".into(),
         author: "User".into(), time: "2026-12-03 12:00:00".into(), references: String::new(),
-        parents: vec!["b".repeat(40), "c".repeat(40)] };
+        parents: vec!["b".repeat(40)] };
     let mut state = State { opened: true, page: Page::Detail, focus: "history-summary".into(),
         section: "remote".into(), reference_section: "remote".into(), history: vec![commit.clone()], ..State::default() };
     state.selected.insert("history".into(), commit.oid.clone());
     let detail = CommitDetail { commit, parent: 0, files: ["src/a.rs", "src/b.rs", "src/c.rs"].into_iter()
-        .map(|path| ChangedFile { path: path.into(), status: "M".into() }).collect() };
+        .map(|path| ChangedFile { old_path:None, path: path.into(), status: "M".into() }).collect() };
     deliver(&mut state, &json!({"kind":"commit_preview"}),
         Reply::CommitPreview { detail, diff: Some(diff("src/a.rs", 0)), diff_error: None }, None);
     state
@@ -19,7 +19,7 @@ fn state() -> State {
 
 /// Build small immutable historical content with an explicit real parent identity.
 fn diff(path: &str, parent: usize) -> FileDiff {
-    FileDiff { path: path.into(), source: DiffSource::History { commit: "a".repeat(40), parent },
+    FileDiff { old_path:None, path: path.into(), source: DiffSource::History { commit: "a".repeat(40), parent },
         old: TextVersion { binary: None, text: "old\n".into(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: format!("new {path}\n"), exists: true, mode: "100644".into() },
         version: format!("{path}:{parent}"), rows: vec![], changes: vec![] }
@@ -137,7 +137,7 @@ fn changed_file_tree_reuses_immutable_rows_and_filters_old_directory_folds() {
     }
     state.collapsed.insert("history-dir:src".into());
     let mut detail = state.detail.clone().unwrap();
-    detail.files = vec![ChangedFile { path: "fresh/deleted.rs".into(), status: "D".into() }];
+    detail.files = vec![ChangedFile { old_path:None, path: "fresh/deleted.rs".into(), status: "D".into() }];
     state.receive_detail(detail);
     let mut replaced = action(&mut state, "files", "select", "fresh/deleted.rs").surface.unwrap().panel.unwrap();
     assert!(replaced.list_snapshots["files"].revision > revision);
@@ -188,27 +188,35 @@ fn leaving_files_discards_preview_results_without_reopening_detail() {
     assert!(matches!(state.page, Page::History));
 }
 
+/// Promote the same fixture to two real parent groups without inventing unloaded rows.
+fn merge_state() -> State {
+    let mut state=state();
+    let mut detail=state.detail.clone().unwrap();
+    detail.commit.parents.push("c".repeat(40));
+    state.receive_preview(detail,Some(diff("src/a.rs",0)));state
+}
+
 #[test]
-fn file_selection_during_parent_change_keeps_latest_path_in_either_response_order() {
+fn selecting_loaded_group_discards_pending_other_parent_in_either_order() {
     for file_first in [false, true] {
-        let mut state = state();
-        let old = select(&mut state, "src/c.rs");
+        let mut state = merge_state();
+        let old = select(&mut state, "history-file:0:src/c.rs");
         let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
         assert_eq!(state.detail.as_ref().unwrap().parent, 1);
         assert!(state.diff.is_none());
-        let b = select(&mut state, "src/b.rs");
-        assert_eq!(state.pending[&b].history_file.as_ref().unwrap().parent, 1);
         let detail = state.detail.clone().unwrap();
-        if file_first { response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) }); }
+        let b = select(&mut state, "history-file:0:src/b.rs");
+        assert_eq!(state.pending[&b].history_file.as_ref().unwrap().parent, 0);
+        if file_first { response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) }); }
         response(&mut state, parent.services[0].token,
             Reply::CommitPreview { detail, diff: Some(diff("src/c.rs", 1)), diff_error: None });
-        assert_eq!(state.selected["files"], "src/b.rs");
+        assert_eq!(state.selected["files"], "history-file:0:src/b.rs");
         if !file_first {
             assert!(state.diff.is_none(), "the older bundled file cannot flash while the latest file loads");
-            response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
+            response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) });
         }
         response(&mut state, old, Reply::Diff { diff: diff("src/c.rs", 0) });
-        assert!(matches!(state.diff.as_ref().unwrap().source, DiffSource::History { parent: 1, .. }));
+        assert!(matches!(state.diff.as_ref().unwrap().source, DiffSource::History { parent: 0, .. }));
         assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
         assert_eq!(state.focus, "files");
     }
@@ -216,37 +224,32 @@ fn file_selection_during_parent_change_keeps_latest_path_in_either_response_orde
 
 #[test]
 fn pending_parent_preview_reuses_its_file_and_later_missing_path_falls_back() {
-    let mut state = state();
+    let mut state = merge_state();
     let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
-    assert!(action(&mut state, "files", "select", "src/a.rs").services.is_empty());
-    assert!(action(&mut state, "files", "open-file", "src/a.rs").services.is_empty());
-    assert_eq!(state.focus, "new");
-    action(&mut state, "new", "escape", "");
-    let b = select(&mut state, "src/b.rs");
+    assert!(action(&mut state, "files", "select", "history-parent:1").services.is_empty());
+    assert!(action(&mut state, "files", "open-file", "history-file:1:src/a.rs").services.is_empty(),"unloaded rows cannot be activated");
+    assert_eq!(state.focus, "files");
     let mut detail = state.detail.clone().unwrap();
-    detail.files.retain(|file| file.path == "src/a.rs");
+    detail.files.retain(|file| file.path == "src/b.rs");
     response(&mut state, parent.services[0].token,
-        Reply::CommitPreview { detail, diff: Some(diff("src/a.rs", 1)), diff_error: None });
-    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
-    assert_eq!(state.selected["files"], "src/a.rs");
-    assert_eq!(state.diff.as_ref().unwrap().path, "src/a.rs");
+        Reply::CommitPreview { detail, diff: Some(diff("src/b.rs", 1)), diff_error: None });
+    assert_eq!(state.selected["files"], "history-file:1:src/b.rs");
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
     assert_eq!(state.focus, "files");
 }
 
 #[test]
 fn missing_latest_path_falls_back_to_the_nonfirst_file_already_returned_by_parent_query() {
-    let mut state = state();
-    let c = select(&mut state, "src/c.rs");
+    let mut state = merge_state();
+    let c = select(&mut state, "history-file:0:src/c.rs");
     response(&mut state, c, Reply::Diff { diff: diff("src/c.rs", 0) });
     let parent = state.handle(input(PluginEvent::Ui { action: "parent".into(), argument: json!({"parent":1}) }, ""));
-    let b = select(&mut state, "src/b.rs");
     let mut detail = state.detail.clone().unwrap();
-    detail.files.retain(|file| file.path != "src/b.rs");
+    detail.files.retain(|file| file.path != "src/c.rs");
     response(&mut state, parent.services[0].token,
-        Reply::CommitPreview { detail, diff: Some(diff("src/c.rs", 1)), diff_error: None });
-    response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 1) });
-    assert_eq!(state.selected["files"], "src/c.rs");
-    assert_eq!(state.diff.as_ref().unwrap().path, "src/c.rs");
+        Reply::CommitPreview { detail, diff: Some(diff("src/b.rs", 1)), diff_error: None });
+    assert_eq!(state.selected["files"], "history-file:1:src/b.rs");
+    assert_eq!(state.diff.as_ref().unwrap().path, "src/b.rs");
     assert_eq!(state.focus, "files");
 }
 

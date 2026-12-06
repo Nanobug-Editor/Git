@@ -23,7 +23,7 @@ impl State {
     }
 
     /// Names are entered in a native editor; the helper remains responsible for Git validation.
-    fn prompt(&mut self, title: String, text: String, operation: Value, field: &str) {
+    pub(super) fn prompt(&mut self, title: String, text: String, operation: Value, field: &str) {
         self.menu = None;
         self.prompt = Some(Prompt { title, text, operation, field: field.into(), id: self.revision + 1 });
         self.focus("prompt");
@@ -65,7 +65,7 @@ impl State {
             "prompt-base" => {if let Some(prompt)=&mut self.prompt {prompt.operation["base"]=argument["text"].clone();}}
             "prompt-encoding" => {if let Some(prompt)=&mut self.prompt {prompt.operation["encoding"]=json!(match prompt.operation["encoding"].as_str(){Some("UTF-8")=>"UTF-16LE",Some("UTF-16LE")=>"UTF-16BE",_=>"UTF-8"});}}
             "prompt-message" => {if let Some(prompt)=&mut self.prompt {prompt.operation["message"]=argument["text"].clone();}}
-            "prompt-cancel" => { self.prompt = None; let section = self.section.clone(); self.focus(&section); }
+            "prompt-cancel" => {let jump=self.prompt.as_ref().is_some_and(|prompt|prompt.operation["kind"]=="locate_history");self.prompt = None;let target=if jump{"history".into()}else{self.section.clone()};self.focus(&target);}
             "prompt-confirm" => {
                 if let Some(prompt) = self.prompt.take() {
                     let value = prompt.text.trim();
@@ -77,7 +77,7 @@ impl State {
                         if operation["_clipboard"]==true {operation["destination"]=Value::Null;}
                         operation.as_object_mut().unwrap().remove("_clipboard");
                     }
-                    let section = self.section.clone(); self.focus(&section);
+                    let section = if operation["kind"]=="locate_history" {"history".into()}else{self.section.clone()}; self.focus(&section);
                     return Some(operation);
                 }
             }

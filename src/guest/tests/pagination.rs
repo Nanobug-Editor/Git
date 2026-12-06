@@ -314,8 +314,8 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
     state.receive_history(&json!({"skip":0}), commits(0, 10_000), true);
     state.page = Page::Detail;
     state.detail = Some(CommitDetail { commit: state.history[0].clone(), parent: 0,
-        files: vec![ChangedFile { path: "large.rs".into(), status: "M".into() }] });
-    state.diff = Some(FileDiff { path: "large.rs".into(),
+        files: vec![ChangedFile { old_path:None, path: "large.rs".into(), status: "M".into() }] });
+    state.diff = Some(FileDiff { old_path:None, path: "large.rs".into(),
         source: DiffSource::History { commit: state.history[0].oid.clone(), parent: 0 },
         new: TextVersion { binary: None, text: "new contents\n".repeat(50_000), exists: true, mode: "100644".into() },
         old: TextVersion { binary: None, text: "old contents\n".repeat(50_000), exists: true, mode: "100644".into() },

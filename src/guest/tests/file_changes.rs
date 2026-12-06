@@ -82,3 +82,33 @@ fn rejected_and_unknown_callbacks_keep_invalidation_for_the_next_gesture() {
     assert!(layout.services.is_empty());
     assert!(state.disk_refresh);
 }
+
+/// Continuous file writes must not consume an entire service chain while the user is idle.
+#[test]
+fn successful_refresh_keeps_later_invalidations_for_the_next_gesture() {
+    let mut state = State { opened: true, page: Page::History, ..Default::default() };
+    state.update_snapshot(snapshot());
+    for sequence in 1..=24 {
+        let output = state.handle(input(PluginEvent::Ui { action: "refresh".into(), argument: Value::Null }, "draft"));
+        assert_eq!(output.services.len(), 1, "a gesture refreshes the latest state");
+        let token = output.services[0].token;
+        let changed = state.handle(input(PluginEvent::FilesChanged { batch: nanobug_plugin_sdk::files::Batch {
+            sequence, rescan: false, changes: vec![nanobug_plugin_sdk::files::Change {
+                path: "build.log".into(), kind: nanobug_plugin_sdk::files::Kind::Changed,
+            }],
+        } }, "draft"));
+        assert!(changed.services.is_empty());
+        let completed = state.handle(input(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
+            token, value: Ok(json!({"code": 0, "truncated": false, "stderr": "",
+                "stdout": serde_json::to_string(&Response { result: Ok(Reply::Snapshot { snapshot: snapshot() }) }).unwrap()})),
+        } }, "draft"));
+        assert!(completed.services.is_empty(), "successful reads cannot repeatedly renew file refreshes");
+        assert!(state.disk_refresh, "changes arriving during the read remain pending");
+        assert!(state.pending.is_empty());
+        assert!(state.handle(input(PluginEvent::Layout, "draft")).services.is_empty());
+    }
+    let next = state.handle(input(PluginEvent::Ui { action: "select".into(), argument: json!({"pane":"local","id":"refs/heads/main"}) }, "draft"));
+    assert_eq!(next.services.len(), 1, "the next gesture coalesces pending notifications");
+    assert!(!state.disk_refresh);
+    assert_eq!(state.draft, "draft");
+}

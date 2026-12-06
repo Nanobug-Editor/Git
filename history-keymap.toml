@@ -1,0 +1,16 @@
+# Declarative bindings for the native history list; no private key-prefix interpreter.
+[[bindings]]
+key = "R"
+action = "history-scope"
+[[bindings]]
+key = "F"
+action = "query-filter-open"
+[[bindings]]
+key = "J"
+action = "history-jump"
+[[bindings]]
+key = "L"
+action = "more-history"
+[[bindings]]
+key = "O"
+action = "history-graph"

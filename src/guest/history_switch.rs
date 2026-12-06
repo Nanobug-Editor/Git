@@ -107,6 +107,7 @@ impl State {
             resolved.push(commit);
         }
         self.park_range();
+        self.history_offset=0;
         // Matching first-page topology still belongs to the same immutable pagination tip.
         let same_prefix = !resolved.is_empty()
             && resolved.len() <= self.history.len()

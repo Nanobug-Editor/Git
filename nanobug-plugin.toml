@@ -1,6 +1,6 @@
 name = "Git"
 id = "git"
-version = "0.1.43"
+version = "0.1.44"
 description = "Native Git history, selective commits and three-way merge resolution."
 permissions = ["read_project", "read_document", "edit_document", "change_files", "run_tool"]
 keymaps = "keymaps.toml"
@@ -12,7 +12,7 @@ nanobug = "^0.1.1"
 ui_update = "ui-update-1"
 file_changes = "file-changes-2026-12-05-1"
 ui_state = "ui-state-1"
-native_panel = "native-panel-2026-12-06-2"
+native_panel = "native-panel-2026-12-07-1"
 
 [[modules]]
 id = "git"
@@ -24,6 +24,39 @@ interactive = true
 id = "open"
 title = "Open Git panel"
 module = "git"
+
+[[commands]]
+id = "file-history"
+title = "Git 文件历史 / Git file history"
+module = "git"
+context_menu = true
+contexts = ["editor_normal", "editor_visual", "explorer"]
+
+[[commands]]
+id = "jump-history"
+title = "Locate Git commit"
+module = "git"
+
+[[commands]]
+id = "line-history"
+title = "Git 行／选区历史 / Git line history"
+module = "git"
+context_menu = true
+contexts = ["editor_normal", "editor_visual"]
+
+[[commands]]
+id = "blame"
+title = "切换 Git Blame"
+module = "git"
+context_menu = true
+contexts = ["editor_normal", "editor_visual"]
+
+[[commands]]
+id = "blame-investigate"
+title = "调查当前行的 Git Blame"
+module = "git"
+context_menu = true
+contexts = ["editor_normal", "editor_visual"]
 
 [settings.git-path]
 title = "Git program"

@@ -63,7 +63,7 @@ fn response(state: &mut State, token: u32, reply: Reply) -> Output {
 }
 
 fn diff(path: &str) -> FileDiff {
-    FileDiff { path: path.into(), source: DiffSource::Unstaged,
+    FileDiff { old_path:None, path: path.into(), source: DiffSource::Unstaged,
         old: TextVersion { binary: None, text: "before\n".into(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: String::new(), exists: false, mode: String::new() },
         version: "v1".into(), rows: vec![], changes: vec![] }

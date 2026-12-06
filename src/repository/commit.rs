@@ -68,7 +68,7 @@ fn commit_selected(git:&Git,message:&str,selections:&[Selection],expected_head:O
     }
     let mut files: BTreeMap<&str, Vec<&Selection>> = BTreeMap::new();
     for selection in selections {
-        if matches!(selection.source, DiffSource::History { .. }|DiffSource::Local{..}) {
+        if matches!(selection.source, DiffSource::History { .. }|DiffSource::Local{..}|DiffSource::Trees{..}) {
             return Err(failure("历史差异不能加入待提交范围"));
         }
         pending::check(git, &selection.path, &selection.version)?;

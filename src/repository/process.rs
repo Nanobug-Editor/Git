@@ -9,7 +9,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-enum LineFilter {Prefix(String),Ids(HashSet<String>)}
+enum LineFilter {Prefix(String),Index(String),Ids(HashSet<String>),CommitHeaders}
 
 /// The immutable executable and project scope captured for one helper request.
 pub(super) struct Git {
@@ -94,6 +94,13 @@ impl Git {
             .map_err(|_| failure("Git 返回了无法显示的非 UTF-8 数据"))
     }
 
+    /// History presentation uses a fixed UTC clock without changing author/write environments.
+    pub(super) fn history_text(&self,args:&[&str])->Result<String,Failure> {
+        String::from_utf8(self.run_with_env(args,&[],&[("TZ","UTC".into())])?)
+            .map(|value|value.trim_end_matches(['\r','\n']).to_owned())
+            .map_err(|_|failure("Git 返回了无法显示的非 UTF-8 数据"))
+    }
+
     /// Supply bounded input and optionally use an isolated index; never invokes a shell.
     pub(super) fn run(
         &self,
@@ -107,6 +114,39 @@ impl Git {
     /// Retain only matching lines while draining a large graph in a single Git traversal.
     pub(super) fn matching_lines(&self,args:&[&str],prefix:String)->Result<String,Failure>{
         String::from_utf8(self.run_select(args,&[],None,Some(LineFilter::Prefix(prefix)),&[])?).map_err(|_|failure("Git 图输出不是 UTF-8"))
+    }
+
+    /// Stream a bounded target match while feeding fixed traversal roots through stdin.
+    pub(super) fn matching_input_lines(&self,args:&[&str],input:&[u8],prefix:String)->Result<String,Failure>{
+        String::from_utf8(self.run_select(args,input,None,Some(LineFilter::Prefix(prefix)),&[])?).map_err(|_|failure("Git 图输出不是 UTF-8"))
+    }
+
+    /// Retain only the matching row's index while draining a potentially large commit walk.
+    pub(super) fn input_line_index(&self,args:&[&str],input:&[u8],oid:String)->Result<Option<usize>,Failure>{
+        let bytes=self.run_select(args,input,None,Some(LineFilter::Index(oid)),&[])?;
+        if bytes.is_empty(){return Ok(None);}
+        std::str::from_utf8(&bytes).ok().and_then(|text|text.parse().ok()).map(Some).ok_or_else(||failure("提交定位索引无效"))
+    }
+
+    /// Read actual ordered parent headers without retaining commit messages or walking ancestry.
+    pub(super) fn commit_parents(&self,ids:&[String])->Result<std::collections::BTreeMap<String,Vec<String>>,Failure>{
+        if ids.is_empty(){return Ok(Default::default());}
+        if ids.len()>1024||ids.iter().any(|id|!matches!(id.len(),40|64)||!id.bytes().all(|b|b.is_ascii_hexdigit())) {return Err(failure("父提交查询超过边界"));}
+        let input=format!("{}\n",ids.join("\n"));
+        let bytes=self.run_select(&["cat-file","--batch"],input.as_bytes(),None,Some(LineFilter::CommitHeaders),&[])?;
+        let text=String::from_utf8(bytes).map_err(|_|failure("父提交头编码无效"))?;
+        let result:std::collections::BTreeMap<_,_>=text.lines().filter_map(|line|{let mut fields=line.split_whitespace();Some((fields.next()?.to_owned(),fields.map(str::to_owned).collect()))}).collect();
+        if result.len()!=ids.len(){return Err(failure("父提交头不完整"));}Ok(result)
+    }
+
+    /// Git owns the shallow boundary file location, including linked worktrees.
+    pub(super) fn shallow_commits(&self)->Result<HashSet<String>,Failure>{
+        let value=self.text(&["rev-parse","--is-shallow-repository","--git-path","shallow"])?;
+        let mut lines=value.lines();if lines.next()!=Some("true"){return Ok(HashSet::new());}
+        let file=lines.next().ok_or_else(||failure("浅克隆边界路径缺失"))?;
+        let path=Path::new(file);let path=if path.is_absolute(){path.to_owned()}else{self.root.join(path)};
+        let mut text=String::new();std::fs::File::open(path).and_then(|file|file.take(1024*1024+1).read_to_string(&mut text)).map_err(|error|failure(error.to_string()))?;
+        if text.len()>1024*1024{return Err(failure("浅克隆边界超过预算"));}Ok(text.lines().map(str::to_owned).collect())
     }
 
     /// Retain a bounded selected set while Git determines topological order over the full graph.
@@ -205,19 +245,56 @@ impl Git {
 /// Drain streams fully while retaining only the advertised maximum bytes.
 /// Line filtering keeps graph-query memory bounded by one row plus the selected neighbors.
 fn capture_matching(pipe:impl Read,filter:&LineFilter)->std::io::Result<(Vec<u8>,bool)> {
+    if matches!(filter,LineFilter::CommitHeaders){return capture_commit_headers(pipe);}
     use std::io::BufRead;
     let mut reader=std::io::BufReader::new(pipe);let mut line=Vec::new();let mut result=Vec::new();let limit=2*1024*1024;
+    let mut index=0usize;
     loop {
         line.clear();let read=reader.by_ref().take((limit+1) as u64).read_until(b'\n',&mut line)?;
         if read==0 {break;}
         if line.len()>limit{return Ok((result,true));}
-        let matches=match filter{LineFilter::Prefix(prefix)=>line.starts_with(prefix.as_bytes()),LineFilter::Ids(ids)=>std::str::from_utf8(&line).is_ok_and(|line|ids.contains(line.trim_end()))};
+        if let LineFilter::Index(oid)=filter {
+            if std::str::from_utf8(&line).is_ok_and(|line|line.trim_end()==oid){result=index.to_string().into_bytes();}
+            index=index.saturating_add(1);continue;
+        }
+        let matches=match filter{LineFilter::Prefix(prefix)=>line.starts_with(prefix.as_bytes()),LineFilter::Ids(ids)=>std::str::from_utf8(&line).is_ok_and(|line|ids.contains(line.trim_end())),LineFilter::CommitHeaders|LineFilter::Index(_)=>unreachable!()};
         if matches {
             if result.len()+line.len()>limit{return Ok((result,true));}
             result.extend_from_slice(&line);
         }
     }
     Ok((result,false))
+}
+
+/// Consume length-framed commit objects a header line at a time; discard bodies in fixed buffers.
+fn capture_commit_headers(pipe:impl Read)->std::io::Result<(Vec<u8>,bool)> {
+    use std::io::{BufRead,BufReader,Error,ErrorKind};
+    let bad=||Error::new(ErrorKind::InvalidData,"invalid commit header batch");
+    let mut reader=BufReader::new(pipe);let mut output=Vec::new();let mut count=0;
+    loop {
+        let mut header=String::new();let read=Read::by_ref(&mut reader).take(256).read_line(&mut header)?;
+        if read==0{break;}let fields:Vec<_>=header.split_whitespace().collect();
+        if fields.len()!=3||fields[1]!="commit"||!header.ends_with('\n'){return Err(bad());}
+        let size=fields[2].parse::<u64>().map_err(|_|bad())?;
+        count+=1;if count>1024{return Err(bad());}
+        output.extend_from_slice(fields[0].as_bytes());
+        let mut body=Read::by_ref(&mut reader).take(size);let mut line=Vec::new();
+        loop {
+            line.clear();let read=Read::by_ref(&mut body).take(65537).read_until(b'\n',&mut line)?;
+            if read==0||line.len()>65536{return Err(bad());}
+            if line==b"\n"{break;}
+            if let Some(parent)=line.strip_prefix(b"parent "){
+                let parent=parent.strip_suffix(b"\n").ok_or_else(bad)?;
+                if !matches!(parent.len(),40|64)||!parent.iter().all(u8::is_ascii_hexdigit){return Err(bad());}
+                output.push(b' ');output.extend_from_slice(parent);
+            }
+            if output.len()>2*1024*1024{return Err(bad());}
+        }
+        let left=body.limit();if std::io::copy(&mut body,&mut std::io::sink())?!=left{return Err(bad());}
+        let mut newline=[0];reader.read_exact(&mut newline)?;if newline!=[b'\n']{return Err(bad());}
+        output.push(b'\n');
+    }
+    Ok((output,false))
 }
 
 fn capture(mut pipe: impl Read, limit: usize) -> std::io::Result<(Vec<u8>, bool)> {

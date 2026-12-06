@@ -61,6 +61,11 @@ pub fn execute(root: &Path, mut request: Request) -> Response {
             | Operation::Preservations
             | Operation::FilePlan{..}
             | Operation::CompareLocal{..}
+            | Operation::CompareTrees{..}
+            | Operation::HistoryMergeReview{..}
+            | Operation::PrepareLineHistory{..}
+            | Operation::Blame{..}
+            | Operation::BlamePrevious{..} | Operation::BlameAt{..}
             | Operation::ExportPatch{..}
             | Operation::RevisionTree{..}
             | Operation::RevisionBlob{..}
@@ -71,6 +76,8 @@ pub fn execute(root: &Path, mut request: Request) -> Response {
             | Operation::Browse { .. }
             | Operation::Refresh { .. }
             | Operation::History { .. }
+            | Operation::QueryHistory { .. }
+            | Operation::LocateHistory { .. }
             | Operation::HistoryDelta { .. }
             | Operation::HistoryDetail { .. }
             | Operation::CommitDetail { .. }
@@ -148,11 +155,45 @@ pub fn execute(root: &Path, mut request: Request) -> Response {
             Operation::Snapshot => Ok(Reply::Snapshot {
                 snapshot: snapshot(&git)?,
             }),
-            Operation::CompareLocal{revision} => {
+            Operation::CompareLocal{revision,path,historical_path,documents} => {
                 let revision=git.commit(&revision)?;
-                let files=history::changed_files(&git.text(&["diff","--name-status","--no-renames","-z",&revision,"--"])?)?;
+                if let Some(path)=path {
+                    let full=diff::checked_path(&git,&path)?;
+                    let previous=historical_path.as_deref().unwrap_or(&path);diff::checked_path(&git,previous)?;
+                    let metadata=git.text(&["ls-tree","-z",&revision,"--",previous])?;
+                    if full.is_dir()||metadata.starts_with("040000 "){
+                        let literal=format!(":(literal){path}");
+                        let files=history::changed_files(&git.text(&["diff","--name-status","--no-renames","-z",&revision,"--",&literal])?)?;
+                        return Ok(Reply::LocalFiles{revision,files});
+                    }
+                    let exists=!metadata.is_empty();
+                    let local=std::fs::symlink_metadata(&full).is_ok();
+                    if !exists&&!local{return Err(failure("该文件在历史版本和本地都不存在"));}
+                    let status=match (exists,local){(true,true)=>"M",(true,false)=>"D",_=>"A"};
+                    return Ok(Reply::LocalFiles{revision,files:vec![crate::protocol::ChangedFile{path,old_path:historical_path,status:status.into()}]});
+                }
+                let mut files=history::changed_files(&git.text(&["diff","--name-status","--no-renames","-z",&revision,"--"])?)?;
+                if documents.len()>128{return Err(failure("打开文档超过比较预算"));}
+                for (captured,stamp) in documents {
+                    let Ok(path)=history::captured_path(&git,&captured)else{continue;};
+                    if files.iter().any(|file|file.path==path){continue;}
+                    let full=diff::checked_path(&git,&path)?;
+                    let equal=std::fs::metadata(&full).is_ok_and(|metadata|metadata.len()<=1024*1024)
+                        &&std::fs::read_to_string(&full).is_ok_and(|text|crate::protocol::text_stamp(&text)==stamp);
+                    if !equal {files.push(crate::protocol::ChangedFile{path,old_path:None,status:"M".into()});}
+                }
                 Ok(Reply::LocalFiles{revision,files})
             },
+            Operation::CompareTrees{base,tip}=>{
+                let base=git.commit(&base)?;let tip=git.commit(&tip)?;
+                let files=history::changed_files(&git.text(&["diff-tree","--no-commit-id","--name-status","--find-renames=50%","-l1000","-r","-z",&base,&tip,"--"])?)?;
+                Ok(Reply::TreeFiles{base,tip,files})
+            }
+            Operation::HistoryMergeReview{commit,left,right,path}=>history::review_merge(&git,&commit,left,right,&path),
+            Operation::PrepareLineHistory{revision,path,lines,text}=>history::prepare_lines(&git,&revision,&path,lines,text.as_deref()),
+            Operation::Blame{revision,path,text}=>history::blame(&git,&revision,&path,text.as_deref()),
+            Operation::BlamePrevious{commit,path,line,parent}=>history::blame_previous(&git,&commit,&path,line,parent),
+            Operation::BlameAt{revision,path,line}=>history::blame_at(&git,&revision,&path,line),
             Operation::ExportPatch{commits,base,reverse,encoding,destination,overwrite} => patch::export(&git,&commits,&base,reverse,&encoding,destination.as_deref(),overwrite),
             Operation::WorkPreview { source, path } => Ok(pending::preview(
                 &git, snapshot(&git)?, source.as_ref(), path.as_deref(), String::new())),
@@ -171,6 +212,8 @@ pub fn execute(root: &Path, mut request: Request) -> Response {
                     diff_error,
                 })
             }
+            Operation::QueryHistory { query, snapshot, skip, limit } => history::page(&git,query,snapshot,skip,limit),
+            Operation::LocateHistory {value,query,snapshot}=>history::locate(&git,&value,query,snapshot),
             Operation::History {
                 reference,
                 skip,

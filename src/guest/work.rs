@@ -32,6 +32,7 @@ impl Preview {
 
 /// Any mutation holds the interaction against a second command until its outcome is known.
 pub(super) fn is_write(operation: &Value) -> bool {
+    if matches!(operation["kind"].as_str(),Some("query_history"|"locate_history"|"compare_trees"|"history_merge_review"|"prepare_line_history"|"blame"|"blame_at"|"blame_previous"|"annotate_document")) {return false;}
     if matches!(operation["kind"].as_str(),Some("menu_eligibility"|"file_plan"|"bind_document"|"compare_local"|"export_patch"|"preservations"|"push_review"|"reset_review"|"replay_review"|"prepare_rewrite"|"prepare_fixup"|"prepare_worktree"|"workspace_choose"|"workspace_open")){return false;}
     !matches!(operation.get("kind").and_then(Value::as_str), Some("probe" | "snapshot" | "work_preview" | "check" | "browse" | "refresh" | "history" | "history_delta" | "history_detail" | "history_preview" | "commit_detail" | "commit_preview" | "diff" | "merge_file" | "revision_tree" | "revision_blob" | "related"))
 }
@@ -45,7 +46,7 @@ mod tests {
     fn visual_ranges_merge_with_whole_and_partial_selections() {
         let mut state = State::default();
         let version = "v".to_string();
-        state.diff = Some(FileDiff { path:"file".into(), source:DiffSource::Unstaged,
+        state.diff = Some(FileDiff { old_path:None, path:"file".into(), source:DiffSource::Unstaged,
             new:TextVersion { binary: None, text:"0\n1\n2\n3\n4\n5\n".into(), exists:true, mode:"100644".into() },
             old:TextVersion { binary: None, text:String::new(), exists:false, mode:"100644".into() },
             version:version.clone(), rows:vec![], changes:(0..6).map(|id| Change { id, old_start:0, old_end:0,
@@ -69,6 +70,10 @@ pub(super) fn file_id(source: &DiffSource, path: &str) -> String {
 impl State {
     /// Only changed files lose their saved selections on a new repository snapshot.
     pub(super) fn update_snapshot(&mut self, snapshot: Snapshot) {
+        if self.history_query.is_some()&&self.snapshot.as_ref().is_some_and(|old|old.head!=snapshot.head||
+            !old.references.iter().map(|reference|(&reference.name,&reference.oid)).eq(snapshot.references.iter().map(|reference|(&reference.name,&reference.oid)))){
+            self.history_stale=true;
+        }
         self.cached_mutable = false;
         self.snapshot_fingerprint = snapshot_fingerprint(&snapshot);
         self.selections.retain(|_, selection| snapshot.files.iter().any(|file|
@@ -234,7 +239,7 @@ impl State {
                 return Some(json!({"kind":if file.source == DiffSource::Staged {"unstage"} else {"stage"},"path":file.path,"version":file.version}));
             }
             "add-lines" | "remove-lines" => {
-                let Some(diff) = self.diff.as_ref().filter(|diff| !matches!(diff.source, DiffSource::History { .. })) else { return None; };
+                let Some(diff) = self.diff.as_ref().filter(|diff| matches!(diff.source, DiffSource::Staged|DiffSource::Unstaged)) else { return None; };
                 let range = argument.get("lines").and_then(Value::as_array);
                 let Some(range) = range.filter(|range| range.len() == 2) else {
                     self.message = "先在差异内容中用 V 选择改动行，再打开菜单。".into(); return None;

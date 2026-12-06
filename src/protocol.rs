@@ -8,6 +8,12 @@ pub use nanobug_comparison::{Change, ChangeKind, DiffRow, MergeAction, MergeBloc
 mod decode;
 mod compact;
 mod cache;
+mod history_query;
+mod blame;
+mod document_stamp;
+pub use document_stamp::text_stamp;
+pub use blame::{BlameData,BlameRow};
+pub use history_query::{HistoryFilters, HistoryQuery, HistorySnapshot, HistoryTarget, HistoryOrder, HistoryMode};
 pub use cache::snapshot_fingerprint;
 
 /// Complete repository snapshots and diff documents share a finite data payload budget.
@@ -63,6 +69,20 @@ pub struct OperationPlan {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    /// Annotate one immutable source, optionally projecting onto the exact captured local text.
+    Blame {revision:String,path:String,text:Option<String>},
+    /// Resolve previous physical rows through a true parent; ambiguous replacements return choices.
+    BlamePrevious {commit:String,path:String,line:usize,parent:Option<usize>},
+    /// Explicitly selected immutable predecessor, never the numerically adjacent history row.
+    BlameAt {revision:String,path:String,line:usize},
+    /// Resolve source rows before starting an immutable line-history query.
+    PrepareLineHistory {revision:String,path:String,lines:[usize;2],text:Option<String>},
+    /// Read three immutable objects and align the actual committed result against two real parents.
+    HistoryMergeReview { commit:String, left:usize, right:usize, path:String },
+    /// Paginate a selected reachability scope against one immutable root set.
+    QueryHistory { query: HistoryQuery, snapshot: Option<HistorySnapshot>, skip: usize, limit: usize },
+    /// Resolve an exact name or commit abbreviation, then test membership in the captured query.
+    LocateHistory { value:String, query:HistoryQuery, snapshot:Option<HistorySnapshot> },
     MenuEligibility {head:String,commits:Vec<String>,#[serde(default)] references:Vec<String>},
     PrepareWorktree {source:String,branch:String,create:bool,parent:String,name:String,force:bool,#[serde(default)] upstream:Option<String>},
     CreateWorktree {source:String,branch:String,create:bool,parent:String,name:String,force:bool,#[serde(default)] upstream:Option<String>},
@@ -92,7 +112,9 @@ pub enum Operation {
     Preservations,
     RestorePreserved {id:String,action:String},
     FilePlan {source:DiffSource,path:String,version:String,delete:bool},
-    CompareLocal { revision:String },
+    CompareLocal { revision:String, #[serde(default)] path:Option<String>, #[serde(default)] historical_path:Option<String>, #[serde(default)] documents:std::collections::BTreeMap<String,String> },
+    /// Read the complete changed-file set between two explicit trees, without merge-base substitution.
+    CompareTrees { base:String, tip:String },
     /// Aggregate selected changes oldest first, without modifying the real index or worktree.
     ExportPatch { commits:Vec<String>, base:String, reverse:bool, encoding:String, destination:Option<String>, overwrite:bool },
     /// Browse one immutable tree directory; never recurse into unopened children.
@@ -281,6 +303,9 @@ pub struct Response {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
+    Blame {blame:BlameData},
+    PreparedHistory {query:HistoryQuery},
+    HistoryMergeReview { review:HistoricalMerge },
     MenuEligibility {disabled:std::collections::BTreeMap<String,String>},
     WorktreeCreated {path:String,message:String},
     RewritePlan {plan:RewritePlan},
@@ -291,10 +316,12 @@ pub enum Reply {
     Preservations {records:Vec<Preservation>},
     FilePlan {file_operation:nanobug_plugin_sdk::FileOperation},
     LocalFiles { revision:String, files:Vec<ChangedFile> },
+    TreeFiles { base:String, tip:String, files:Vec<ChangedFile> },
     Patch { text:String },
     RevisionTree { revision:String, path:String, #[serde(rename="tree_entries")] entries:Vec<TreeEntry>, more:bool },
     RevisionBlob { revision:String, path:String, mode:String, text:String, binary:Option<Vec<u8>> },
     Related { targets:Vec<String> },
+    HistoryLocation { candidates:Vec<HistoryTarget>, visible:bool },
     /// Passive cache validation never rereads immutable historical file contents.
     Checked {
         fingerprint: String,
@@ -342,6 +369,11 @@ pub enum Reply {
         message: String,
     },
     /// A bounded page of commit summaries.
+    QueryHistory { history_snapshot: HistorySnapshot, commits: Vec<Commit>, more: bool,
+        #[serde(default)] file_paths: std::collections::BTreeMap<String,String>,
+        #[serde(default)] boundaries: Vec<String>,
+        projection: std::collections::BTreeMap<String,Vec<String>> },
+    /// Legacy single-reference page, kept readable for original installed packages.
     History {
         commits: Vec<Commit>,
         more: bool,
@@ -461,7 +493,7 @@ impl Response {
         let limit = match &self.result {
             Ok(Reply::Snapshot { .. } | Reply::Browse { .. } | Reply::Checked { .. } | Reply::Updated { .. }
                 | Reply::Diff { .. } | Reply::Refreshed { .. } | Reply::WorkPreview { .. }
-                | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. } | Reply::RevisionBlob{..} | Reply::RevisionTree{..} | Reply::Patch{..} | Reply::FilePlan{..}) => MAX_DIFF_REPLY_BYTES,
+                | Reply::CommitPreview { .. } | Reply::HistoryPreview { .. } | Reply::RevisionBlob{..} | Reply::RevisionTree{..} | Reply::Patch{..} | Reply::FilePlan{..} | Reply::HistoryMergeReview{..} | Reply::Blame{..}) => MAX_DIFF_REPLY_BYTES,
             _ => MAX_CONTROL_BYTES,
         };
         if bytes.len() <= limit {
@@ -682,7 +714,7 @@ pub struct Commit {
     pub message: String,
     /// Display author.
     pub author: String,
-    /// Author time formatted by Git as YYYY-MM-DD HH:mm:ss in the commit's original timezone.
+    /// Committer time displayed as YYYY-MM-DD HH:mm:ss in UTC.
     pub time: String,
     /// Reference decorations returned by Git.
     pub references: String,
@@ -705,8 +737,10 @@ pub struct CommitDetail {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DiffSource {
+    /// Immutable B (left) versus A (right), including non-ancestor revisions.
+    Trees { base:String, tip:String },
     /// Shared local document versus this immutable Git revision.
-    Local { revision:String },
+    Local { revision:String, #[serde(default,skip_serializing_if="Option::is_none")] historical_path:Option<String> },
     /// New commit versus its selected true parent.
     History { commit: String, parent: usize },
     /// Index versus HEAD.
@@ -718,10 +752,26 @@ pub enum DiffSource {
 /// A changed file retains a raw path separate from its tree display.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ChangedFile {
+    /// A recognized rename's previous path in the compared tree; absent for ordinary changes.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub old_path: Option<String>,
     /// Repository-relative path.
     pub path: String,
     /// Git change letter, such as A, M or D.
     pub status: String,
+}
+
+/// Immutable parent/result/parent payload with worker-computed shared display coordinates.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct HistoricalMerge {
+    pub commit:String,
+    pub left:usize,
+    pub right:usize,
+    pub path:String,
+    pub oids:[String;3],
+    pub paths:[String;3],
+    pub versions:[TextVersion;3],
+    pub presentations:[nanobug_plugin_sdk::panel::TextPresentation;3],
 }
 
 /// An immutable text side of an ordinary comparison.
@@ -741,6 +791,9 @@ pub struct TextVersion {
 /// Complete bounded input for paired native editor windows.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FileDiff {
+    /// Syntax and labels for the immutable old side may use another path after a rename.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub old_path: Option<String>,
     /// Repository-relative path.
     pub path: String,
     /// Comparison whose edits can be selected.

@@ -30,6 +30,92 @@ fn seeded() -> (State, BTreeMap<String, Value>) {
     (state, output.ui_state)
 }
 
+/// Large immutable payloads fall back to exact descriptors instead of exceeding the host slot.
+#[test]
+fn large_blame_checkpoint_is_bounded_and_resumes_the_same_source() {
+    let (mut state,mut saved)=seeded();let oid=state.history[0].oid.clone();
+    state.page=Page::Blame;state.focus("blame-source");
+    state.blame=Some(blame::View{pane:Some("blame-source".into()),guard:None,path:"file.rs".into(),revision:oid.clone(),
+        data:Some(crate::protocol::BlameData{revision:oid.clone(),path:"file.rs".into(),text:"large body\n".repeat(600_000),rows:vec![],traced:true,focus_line:7}),focus_line:7,
+        labels:Default::default(),published:None,enabled:true,needs_rebind:false,needs_publish:false});
+    state.persist_data=true;saved.extend(state.checkpoint_patch());
+    assert!(serde_json::to_vec(&saved).unwrap().len()<16*1024*1024);
+    let(mut state,_)=restored(saved);assert!(state.page==Page::Blame);assert!(state.blame.as_ref().unwrap().data.is_none());
+    let output=command(&mut state);let Service::RunToolInput{stdin,..}=&output.services[0].operation else{panic!("resume read")};
+    let request:Request=serde_json::from_str(stdin).unwrap();
+    assert!(matches!(request.operation,Operation::BlameAt{revision,path,line:7} if revision==oid&&path=="file.rs"));
+    assert!(state.pending.values().any(|pending|pending.operation["_resume"]==true));
+}
+
+#[test]
+fn compact_graph_checkpoint_retains_shallow_and_filtered_boundary_kinds() {
+    let(mut state,mut saved)=seeded();state.history_graph[0].shallow=true;state.history_graph[0].omitted=false;
+    state.graph_folds.long_edges=true;state.linear_folds.enabled=true;state.history_checkpoint_len=0;
+    state.persist_data=true;saved.extend(state.checkpoint_patch());
+    let(state,_)=restored(saved);assert!(state.history_graph[0].shallow&&!state.history_graph[0].omitted);
+    assert!(state.graph_folds.long_edges&&state.linear_folds.enabled);
+}
+
+/// Oversized metadata must not revive a previous repository or navigation checkpoint.
+#[test]
+fn oversized_metadata_invalidates_previous_cache_without_exceeding_slot() {
+    let (mut state, mut saved) = seeded();
+    state.snapshot.as_mut().unwrap().references[0].display = "x".repeat(2 * 1024 * 1024);
+    state.snapshot_fingerprint.push('x');
+    state.collapsed.insert("x".repeat(600 * 1024));
+    state.persist_data = true;
+    saved.extend(state.checkpoint_patch());
+    assert_eq!(saved["git.repo"], Value::Null);
+    assert_eq!(saved["git.navigation"], Value::Null);
+    assert!(serde_json::to_vec(&saved).unwrap().len() < 16 * 1024 * 1024);
+    let (restored, _) = restored(saved);
+    assert!(restored.snapshot.is_none());
+}
+
+#[test]
+fn cold_return_reloads_original_query_even_when_the_ref_name_is_unchanged() {
+    let (mut state, mut saved)=seeded();
+    let original=HistorySnapshot{repository:state.snapshot.as_ref().unwrap().root.clone(),roots:vec![state.history[0].oid.clone()],
+        query:HistoryQuery::All{filters:HistoryFilters::default()}};
+    state.history_query=Some(original.clone());state.page=Page::History;state.focus("history");
+    assert!(state.push_query_origin());state.park_range();
+    let mut child=original.clone();child.query.filters_mut().message="child filter".into();
+    state.history_query=Some(child);state.persist_data=true;
+    saved.extend(state.checkpoint_patch());
+    let (mut cold,_)=restored(saved);
+    let request=cold.return_range().expect("reload parked query after restart");
+    assert_eq!(request["kind"],"query_history");
+    assert_eq!(request["snapshot"],serde_json::to_value(original).unwrap());
+    assert_eq!(request["skip"],0);
+}
+
+#[test]
+fn cold_return_from_query_restores_legacy_detail_after_history_delta() {
+    let (mut state,mut saved)=previewed();let original=state.history.clone();
+    state.history_file=Some(HistoryFile{commit:original[0].oid.clone(),parent:0,path:"src/a.rs".into()});
+    let selected=state.selected["history"].clone();assert!(state.history_query.is_none());
+    assert!(state.push_query_origin());state.park_range();state.page=Page::History;
+    state.history_query=Some(HistorySnapshot{repository:state.snapshot.as_ref().unwrap().root.clone(),roots:vec![selected.clone()],
+        query:HistoryQuery::All{filters:HistoryFilters{message:"child".into(),..Default::default()}}});
+    state.persist_data=true;saved.extend(state.checkpoint_patch());let (mut cold,_)=restored(saved);
+    let request=cold.return_range().unwrap();assert_eq!(cold.query_anchor.as_ref(),Some(&selected));
+    let entries=original.iter().map(|commit|crate::protocol::HistoryEntry{oid:commit.oid.clone(),parents:commit.parents.clone(),references:commit.references.clone()}).collect();
+    deliver(&mut cold,&request,Reply::HistoryDelta{entries,commits:original,more:false},None);
+    assert!(cold.range.is_none());assert!(cold.page==Page::Detail);assert!(cold.query_anchor.is_none());
+    assert_eq!(cold.selected.get("history"),Some(&selected));assert_eq!(cold.history_file.as_ref().unwrap().path,"src/a.rs");
+}
+
+#[test]
+fn evicted_large_diff_resumes_saved_file_instead_of_first_file() {
+    let (mut state,mut saved)=previewed();
+    state.detail.as_mut().unwrap().files.push(ChangedFile{old_path:None,path:"src/b.rs".into(),status:"M".into()});
+    state.selected.insert("files".into(),"src/b.rs".into());
+    let diff=state.diff.as_mut().unwrap();diff.path="src/b.rs".into();diff.new.text="b\n".repeat(900_000);
+    state.persist_data=true;saved.extend(state.checkpoint_patch());assert_eq!(saved["git.diff"],Value::Null);
+    let (mut cold,_)=restored(saved);assert_eq!(cold.history_file.as_ref().unwrap().path,"src/b.rs");
+    let output=command(&mut cold);assert_eq!(cold.pending[&output.services[0].token].operation["path"],"src/b.rs");
+}
+
 fn restored(values: BTreeMap<String, Value>) -> (State, Output) {
     let mut state = State::default();
     let mut input = enabled(PluginEvent::Open);
@@ -194,8 +280,8 @@ fn previewed() -> (State, BTreeMap<String, Value>) {
     state.selected.insert("history".into(), commit.oid.clone());
     state.selected.insert("files".into(), "src/a.rs".into());
     state.detail = Some(CommitDetail { commit: commit.clone(), parent: 0,
-        files: vec![ChangedFile { path: "src/a.rs".into(), status: "A".into() }] });
-    state.diff = Some(FileDiff { path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
+        files: vec![ChangedFile { old_path:None, path: "src/a.rs".into(), status: "A".into() }] });
+    state.diff = Some(FileDiff { old_path:None, path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
         old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let value = 42;\n".into(), exists: true, mode: "100644".into() },
         version: "immutable".into(), rows: vec![], changes: vec![] });
@@ -214,7 +300,7 @@ fn local_comparison_restores_origin_and_rebinds_without_replaying_menu(){
     let diff=before.diff.take();
     before.start_local_compare(revision.clone());before.receive_local_files(revision.clone(),files);
     before.diff=diff;
-    before.diff.as_mut().unwrap().source=DiffSource::Local{revision};
+    before.diff.as_mut().unwrap().source=DiffSource::Local{revision,historical_path:None};
     before.bound_paths.insert(format!("{}/src/a.rs",before.snapshot.as_ref().unwrap().root),999);
     before.focus("new");before.persist_data=true;saved.extend(before.checkpoint_patch());
     let (mut cold,loaded)=restored(saved);

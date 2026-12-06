@@ -81,6 +81,35 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 /// Initialize an actual repository with a deterministic local author.
+#[test]
+fn rename_history_stops_at_copy_and_rebirth_even_when_message_filter_hides_boundary() {
+    use nanobug_git_plugin::protocol::{HistoryQuery,HistoryFilters,DiffSource};
+    let folder=repo();let root=folder.path();
+    std::fs::write(root.join("source.txt"),"one\ntwo\nthree\n").unwrap();
+    git(root,&["add","."]);git(root,&["commit","-m","wanted source"]);
+    std::fs::copy(root.join("source.txt"),root.join("copy.txt")).unwrap();
+    git(root,&["add","."]);git(root,&["commit","-m","hidden copy"]);
+    let copy=git(root,&["rev-parse","HEAD"]);
+    git(root,&["mv","copy.txt","renamed 中文.txt"]);git(root,&["commit","-m","wanted rename"]);
+    let renamed=git(root,&["rev-parse","HEAD"]);
+    let query=HistoryQuery::References{references:vec!["HEAD".into()],filters:HistoryFilters{paths:vec!["renamed 中文.txt".into()],follow_renames:true,..Default::default()}};
+    let Reply::QueryHistory{commits,file_paths,..}=request(root,Operation::QueryHistory{query:query.clone(),snapshot:None,skip:0,limit:100}).result.unwrap()else{panic!("history")};
+    assert_eq!(commits.iter().map(|commit|commit.oid.as_str()).collect::<Vec<_>>(),[renamed.as_str(),copy.as_str()]);
+    assert_eq!(file_paths[&copy],"copy.txt");
+    let Reply::Diff{diff}=request(root,Operation::Diff{source:DiffSource::History{commit:renamed.clone(),parent:0},path:"renamed 中文.txt".into()}).result.unwrap()else{panic!("diff")};
+    assert_eq!(diff.old_path.as_deref(),Some("copy.txt"));assert_eq!(diff.old.text,diff.new.text);assert!(diff.old.exists);
+    let mut filtered=query.clone();filtered.filters_mut().message="wanted".into();
+    let Reply::QueryHistory{commits,..}=request(root,Operation::QueryHistory{query:filtered,snapshot:None,skip:0,limit:100}).result.unwrap()else{panic!("filtered")};
+    assert_eq!(commits.iter().map(|commit|commit.oid.as_str()).collect::<Vec<_>>(),[renamed.as_str()]);
+    git(root,&["rm","renamed 中文.txt"]);git(root,&["commit","-m","deleted"]);
+    let Reply::QueryHistory{commits,..}=request(root,Operation::QueryHistory{query:query.clone(),snapshot:None,skip:0,limit:100}).result.unwrap()else{panic!("deleted history")};
+    assert_eq!(commits.len(),3);
+    std::fs::write(root.join("renamed 中文.txt"),"unrelated new identity\n").unwrap();git(root,&["add","."]);git(root,&["commit","-m","rebirth"]);
+    let Reply::QueryHistory{commits,..}=request(root,Operation::QueryHistory{query,snapshot:None,skip:0,limit:100}).result.unwrap()else{panic!("rebirth history")};
+    assert_eq!(commits.len(),1);assert_eq!(commits[0].subject,"rebirth");
+}
+
+/// Initialize an actual repository with a deterministic local author.
 fn repo() -> tempfile::TempDir {
     let folder = tempfile::tempdir().unwrap();
     git(folder.path(), &["init", "-b", "main"]);
@@ -454,7 +483,11 @@ fn history_and_diff_use_the_selected_commits_true_parent() {
     assert!(more);
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].parents, vec![parent]);
-    assert_eq!(commits[0].time, "2026-12-02 01:02:03");
+    let date_output = Command::new(git_path()).current_dir(folder.path()).env("TZ", "UTC")
+        .args(["-c", "log.showSignature=false", "show", "-s", "--format=%cd", "--date=format-local:%Y-%m-%d %H:%M:%S", "HEAD"]).output().unwrap();
+    assert!(date_output.status.success());
+    let committed_at = String::from_utf8(date_output.stdout).unwrap().trim().to_owned();
+    assert_eq!(commits[0].time, committed_at, "display the committer date, independently of --date (author date)");
     let Reply::CommitDetail { detail } = request(
         folder.path(),
         Operation::CommitDetail {
@@ -467,7 +500,7 @@ fn history_and_diff_use_the_selected_commits_true_parent() {
         panic!("detail")
     };
     assert!(detail.commit.message.contains("complete message"));
-    assert_eq!(detail.commit.time, "2026-12-02 01:02:03");
+    assert_eq!(detail.commit.time, committed_at);
     assert_eq!(detail.files[0].path, "中文 file.txt");
     let Reply::Diff { diff } = request(
         folder.path(),

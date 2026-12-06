@@ -4,6 +4,7 @@ use nanobug_plugin_sdk::panel::*;
 
 #[derive(serde::Serialize,serde::Deserialize)]
 pub(super) struct Browser {
+    #[serde(default)] pub origin_focus:String,
     pub revision:String, pub origin:super::Page, pub selected:Option<String>,pub text:Option<(String,TextVersion)>,
     children:BTreeMap<String,(Vec<TreeEntry>,bool)>,pub expanded:BTreeSet<String>,#[serde(skip)] rows:Vec<Row>,
     #[serde(skip)] pub version:u64,#[serde(skip)] pub published:Option<u64>,pub preview_path:Option<String>,
@@ -11,7 +12,7 @@ pub(super) struct Browser {
 
 impl State {
     pub(super) fn browse_revision(&mut self,revision:String)->Option<Value>{
-        self.revision_tree=Some(Browser{revision:revision.clone(),origin:self.page,selected:None,text:None,
+        self.revision_tree=Some(Browser{origin_focus:self.focus.clone(),revision:revision.clone(),origin:self.page,selected:None,text:None,
             children:BTreeMap::new(),expanded:BTreeSet::from([String::new()]),rows:Vec::new(),version:1,published:None,preview_path:None});
         self.page=super::Page::Revision;self.focus("revision-tree");
         Some(json!({"kind":"revision_tree","revision":revision,"path":"","skip":0}))
@@ -63,7 +64,7 @@ impl State {
         })).unwrap_or(TextDocument{id:"revision:empty".into(),read_only:true,..Default::default()});
         let title=tree.map_or_else(String::new,|tree|format!("修订 {}",&tree.revision[..tree.revision.len().min(8)]));
         let title=tree.and_then(|tree|tree.text.as_ref()).map_or_else(||title.clone(),|(path,text)|super::media::title(&title,Some(text),path));
-        panes.push(Pane{id:"revision-preview".into(),title,content:Content::Text{document:document.into()},on_focus:None,bindings:vec![]});
+        panes.push(Pane{id:"revision-preview".into(),title,content:Content::Text{document:document.into()},on_focus:None,bindings:self.bindings("revision-preview")});
         view::split(Axis::Horizontal,vec![(Size::Fixed(30),view::leaf("revision-tree")),(Size::Flex(1),view::leaf("revision-preview"))])
     }
 }

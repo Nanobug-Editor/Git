@@ -5,7 +5,7 @@ use nanobug_plugin_sdk::panel::{self, *};
 use nanobug_plugin_sdk::comparison::{self, ComparisonPane};
 
 /// Package-owned comparison key declaration; the host handles it without a guest callback.
-fn comparison_folding() -> &'static UnchangedFolding {
+pub(super) fn comparison_folding() -> &'static UnchangedFolding {
     static KEYS: std::sync::OnceLock<UnchangedFolding> = std::sync::OnceLock::new();
     KEYS.get_or_init(|| toml::from_str(include_str!("../../comparison-keymap.toml")).expect("bundled comparison keymap"))
 }
@@ -43,13 +43,14 @@ impl State {
             let size = if id == self.section { Size::Flex(1) } else { Size::Fixed(4 + 2 + footer_rows) };
             sections.push(LayoutItem { size, node });
         }
-        let overlay=self.review.is_some()||self.rewrite.is_some()||self.prompt.is_some()||self.worktree_form.is_some();
-        let right = if self.worktree_form.is_some(){self.worktree_layout(&mut panes)}else if self.rewrite.is_some(){self.rewrite_layout(&mut panes)}else if self.review.is_some(){self.review_layout(&mut panes)}else if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
+        let overlay=self.query_filter_draft.is_some()||self.query_picker.is_some()||self.review.is_some()||self.rewrite.is_some()||self.prompt.is_some()||self.worktree_form.is_some();
+        let right = if self.query_filter_draft.is_some(){self.query_filter_layout(&mut panes)}else if self.query_picker.is_some(){self.query_picker_layout(&mut panes)}else if self.worktree_form.is_some(){self.worktree_layout(&mut panes)}else if self.rewrite.is_some(){self.rewrite_layout(&mut panes)}else if self.review.is_some(){self.review_layout(&mut panes)}else if self.prompt.is_some() { self.prompt_layout(&mut panes) } else { match self.page {
             Page::History | Page::Detail => self.history_layout(&mut panes),
             Page::Work => self.work_layout(&mut panes),
             Page::Merge => self.merge_layout(&mut panes),
             Page::Revision => self.revision_layout(&mut panes),
             Page::Local => self.local_compare_layout(&mut panes),
+            Page::Blame => self.blame_layout(&mut panes),
             _ => {
                 panes.push(label("welcome", "Git", ""));
                 leaf("welcome")
@@ -82,6 +83,7 @@ impl State {
             pane.bindings.push(KeyBinding { key: "q".into(), action: "close".into(), argument: Value::Null });
         }
         Panel {
+            dim_column_styles: self.dim_merges,
             context_menu: self.context_menu.clone(),
             selection_groups: panes.iter().filter(|pane|matches!(pane.id.as_str(),"history"|"history-summary"|"history-next"))
                 .map(|pane|(pane.id.clone(),"history".into())).collect(),
@@ -137,16 +139,15 @@ impl State {
         let retained = self.published_history_revision == Some(self.history_revision);
         let rows = if !self.history_publish_ready || retained { Vec::new() } else {
             let start = self.history_append.filter(|(revision, _)| self.published_history_revision == Some(*revision)).map_or(0, |(_, start)| start);
-            self.history.iter().enumerate().skip(start)
-                .map(|(index, commit)| commit_row(commit, self.history_graph.get(index))).collect()
+            self.history_display_rows(start)
         };
         let mut history = list("history", "", rows,
-            self.selected.get("history").filter(|id| self.history_position(id).is_some()).cloned(), "open-commit", self.bindings("history"));
+            self.selected.get("history").filter(|id| self.history_row_visible(id)).cloned(), "open-commit", self.bindings("history"));
         if let Content::List { header: columns, selected, on_reach_end, .. } = &mut history.content {
             *columns = header.clone();
             *on_reach_end = (self.history_more && self.history_switch.is_none()).then(|| "history-reach-end".into());
             if self.history_publish_ready {
-                *selected = self.selected.get("history").filter(|id| self.history_position(id).is_some()).cloned();
+                *selected = self.selected.get("history").filter(|id| self.history_row_visible(id)).cloned();
             }
         }
         // Keep the hidden baseline current on data callbacks so Escape never republishes all rows.
@@ -179,12 +180,18 @@ impl State {
         };
         let title = self.history_switch.as_ref().filter(|reference| !reference.is_empty())
             .map(|reference| format!("提交历史 · {reference}"));
-        if let Some(range)=&self.range {
-            panes.push(Pane {id:"range-actions".into(),title:String::new(),on_focus:None,bindings:vec![],content:Content::Buttons{items:vec![
-                MenuItem{label:"交换方向(&S)".into(),action:"range-swap".into(),argument:Value::Null,disabled:range.returning || range.base.is_empty()},
-                MenuItem{label:"返回(&B)".into(),action:"range-return".into(),argument:Value::Null,disabled:range.returning}]}});
-            frame(&if range.base.is_empty(){format!("修订导航 · {}",range.tip_label)}else{format!("{} 相对 {} 的提交",range.tip_label,range.base_label)},split(Axis::Vertical,vec![(Size::Fixed(3),leaf("range-actions")),(Size::Flex(1),content)]))
-        }else{frame(title.as_deref().unwrap_or("提交历史"), content)}
+        {
+            let mut items=vec![MenuItem{label:format!("范围(&R): {}",self.query_label()),action:"history-scope".into(),argument:Value::Null,disabled:false},
+                MenuItem{label:if self.accepted_query().filters().active(){"筛选: 已应用(&F)"}else{"筛选(&F)"}.into(),action:"query-filter-open".into(),argument:Value::Null,disabled:false},
+                MenuItem{label:"提交时间: UTC".into(),action:"query-filter-open".into(),argument:Value::Null,disabled:false}];
+            if let Some(range)=&self.range {
+                if !range.base.is_empty(){items.push(MenuItem{label:"交换方向(&S)".into(),action:"range-swap".into(),argument:Value::Null,disabled:range.returning});}
+                items.push(MenuItem{label:"返回(&B)".into(),action:"range-return".into(),argument:Value::Null,disabled:range.returning});
+            }
+            panes.push(Pane{id:"history-tools".into(),title:String::new(),on_focus:None,bindings:self.bindings("history-tools"),
+                content:Content::Buttons{items}});
+            frame(title.as_deref().unwrap_or("提交历史"),split(Axis::Vertical,vec![(Size::Fixed(1),inline("history-tools")),(Size::Flex(1),content)]))
+        }
     }
 
     /// Publish the complete composition before data arrives, then fill its stable pane identities.
@@ -197,12 +204,7 @@ impl State {
             .map(|oid| format!("父提交 {} · {}", parent + 1, &oid[..oid.len().min(8)]))
             .unwrap_or_else(|| "初始提交 · 空树基准".into());
         // Build and transmit the complete tree only on a new detail; directory folds are host projections.
-        let rows = if self.published_files_revision == Some(self.files_revision) { Vec::new() } else { file_tree_rows(
-            detail.into_iter().flat_map(|detail| &detail.files)
-                .map(|file| (file.path.as_str(), file.status.as_str())).collect(),
-            "history-dir:", 0, &BTreeSet::new(),
-            |path, status, depth| Row { id: path.into(), depth, file: Some(FileRow { path: path.into(), decoration: status.into() }), ..Default::default() },
-        ) };
+        let rows = if self.published_files_revision == Some(self.files_revision) { Vec::new() } else { self.history_file_rows() };
         let selected = detail.and_then(|_| self.selected.get("files")).cloned();
         let mut files = list("files", "改动文件", rows, selected.clone(), "open-file", self.bindings("files"));
         if self.published_files_revision == Some(self.files_revision)
@@ -211,11 +213,12 @@ impl State {
             // Retained rows are intentionally absent here; validate against the accepted detail,
             // not the empty wire suffix, so entering and leaving the diff preserves the selection.
             *current = selected.filter(|id| {
-                let path = id.strip_prefix("history-dir:").unwrap_or(id);
+                let decoded=self.history_row_file(id);
+                let path=decoded.as_ref().map(|(_,path)|path.as_str()).unwrap_or(id);
                 let hidden = self.collapsed.iter().filter_map(|fold| fold.strip_prefix("history-dir:"))
                     .any(|folder| path.strip_prefix(folder).is_some_and(|tail| tail.starts_with('/')));
                 !hidden && (self.files_directories.contains(id)
-                    || detail.is_some_and(|detail| detail.files.iter().any(|file| &file.path == id)))
+                    || decoded.is_some())
             });
         }
         panes.push(files);
@@ -226,10 +229,10 @@ impl State {
         panes.push(Pane { id: "message".into(), title: "提交完整信息".into(), on_focus: None,
             content: Content::Text { document: TextDocument { id: message_id, text: commit.map_or_else(String::new, |commit| commit.message.clone()), read_only: true,
                 presentation: TextPresentation { gutter: GutterSide::Hidden, soft_wrap: true, ..Default::default() }, ..Default::default() }.into() }, bindings: self.bindings("message") });
-        let comparison = self.diff_panes(panes);
+        let comparison = if self.history_review.is_some(){self.history_review_layout(panes)}else{self.diff_panes(panes)};
         for pane in panes.iter_mut() {
             if pane.id == "new" { pane.title = "当前提交文件".into(); }
-            if pane.id == "old" { pane.title = base.clone(); }
+            if pane.id == "old" { pane.title = self.diff.as_ref().and_then(|diff|diff.old_path.as_ref()).map_or_else(||base.clone(),|path|format!("{base} · {path}")); }
         }
         let content = split(Axis::Horizontal, vec![(Size::Flex(1), split(Axis::Vertical,
             vec![(Size::Flex(2), leaf("files")), (Size::Flex(1), leaf("message"))])),
@@ -250,7 +253,7 @@ impl State {
                 let image=if retain {None}else{super::media::image(if new {&diff.new}else{&diff.old},&diff.path)};
                 TextDocument { id: identity, revision: 0, retain_content: retain && binding.is_none(),binding,
                     text: if retain || binding.is_some() || image.is_some() { String::new() } else if new { diff.new.text.clone() } else { diff.old.text.clone() },image,
-                    read_only: binding.is_none(), path: Some(diff.path.clone()), ..Default::default() }
+                    read_only: binding.is_none(), path: Some(if new {diff.path.clone()}else{diff.old_path.clone().unwrap_or_else(||diff.path.clone())}), ..Default::default() }
             } else { TextDocument { id: format!("empty-{id}"), read_only: true, ..Default::default() } };
             let mut pane = ComparisonPane::new(id, title, document);
             pane.bindings = self.bindings(id);
@@ -261,7 +264,7 @@ impl State {
             .with_unchanged_folding(&comparison_folding().key, comparison_folding().context).append_to(panes)
     }
     /// The host runs pane bindings only outside text entry, preserving Enter for draft newlines.
-    fn bindings(&self, pane: &str) -> Vec<KeyBinding> {
+    pub(super) fn bindings(&self, pane: &str) -> Vec<KeyBinding> {
         if ["new", "old", "message"].contains(&pane) {
             let mut bindings=vec![KeyBinding { key: "m".into(), action: "menu".into(), argument: Value::Null }];
             if pane!="message" && self.diff.as_ref().is_some_and(|diff|self.diff_binding(diff).is_some()) {
@@ -278,7 +281,9 @@ impl State {
         bindings.push(KeyBinding { key: "ContextMenu".into(), action: "menu".into(), argument: Value::Null });
         bindings.push(KeyBinding { key: "r".into(), action: "refresh".into(), argument: Value::Null });
         if pane == "history" {
-            bindings.push(KeyBinding { key: "L".into(), action: "more-history".into(), argument: Value::Null });
+            #[derive(serde::Deserialize)]struct HistoryBindings {bindings:Vec<KeyBinding>}
+            static KEYS:std::sync::OnceLock<Vec<KeyBinding>>=std::sync::OnceLock::new();
+            bindings.extend(KEYS.get_or_init(||toml::from_str::<HistoryBindings>(include_str!("../../history-keymap.toml")).expect("history keymap").bindings).iter().cloned());
         }
         if matches!(pane, "history" | "history-next") {
             bindings.push(KeyBinding { key: "DoubleClick".into(), action: "open-commit".into(), argument: Value::Null });
@@ -412,9 +417,10 @@ fn inline(id: &str) -> Layout { Layout::Inline { id: id.into() } }
 fn frame(title: &str, child: Layout) -> Layout { Layout::Frame { title: title.into(), child: Box::new(child) } }
 
 /// Keep weighted columns and cached graphs identical in each history view; tables need no fallback text.
-fn commit_row(commit: &Commit, graph: Option<&GraphRow>) -> Row {
+pub(super) fn commit_row(commit: &Commit, graph: Option<&GraphRow>) -> Row {
     let hash: String = commit.oid.chars().take(8).collect();
     Row { id: commit.oid.clone(),
+        dimmed_columns: if commit.parents.len() > 1 { vec![1] } else { vec![] },
         columns: [(&hash, 1), (&commit.subject, 5), (&commit.references, 3), (&commit.author, 2), (&commit.time, 3)]
             .into_iter().map(|(text, weight)| ListColumn { text: text.clone(), weight }).collect(),
         graph: graph.cloned(), ..Default::default() }

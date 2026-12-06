@@ -2,6 +2,19 @@
 
 use super::{Git, failure};
 mod delta;
+mod query;
+mod locate;
+mod renames;
+mod merge_review;
+mod lines;
+mod blame;
+pub(super) use blame::read as blame;
+pub(super) use blame::{at as blame_at,previous as blame_previous};
+pub(super) use lines::prepare as prepare_lines;
+pub(super) use merge_review::read as review_merge;
+pub(super) use locate::locate;
+pub(super) use query::page;
+pub(super) use query::path as captured_path;
 pub(super) use delta::switch;
 use crate::protocol::{ChangedFile, Commit, CommitDetail, Failure, Reply};
 
@@ -11,7 +24,7 @@ pub(super) fn related(git:&Git,commit:&str,children:bool)->Result<Reply,Failure>
     let targets=if children {
         let lines=git.matching_lines(&["rev-list","--all","--children"],format!("{oid} "))?;
         lines.split_whitespace().skip(1).map(str::to_owned).collect()
-    }else {git.text(&["log","-1","--format=%P","--end-of-options",&oid,"--"] )?.split_whitespace().map(str::to_owned).collect()};
+    }else {git.commit_parents(&[oid.clone()])?.remove(&oid).ok_or_else(||failure("提交不存在"))?};
     Ok(Reply::Related{targets})
 }
 
@@ -62,16 +75,16 @@ fn log(
 ) -> Result<Vec<Commit>, Failure> {
     let revision = single_revision(reference)?;
     let format = if full_message {
-        "--format=%H%x00%s%x00%B%x00%an%x00%ad%x00%D%x00%P"
+        "--format=%H%x00%s%x00%B%x00%an%x00%cd%x00%D%x00%P"
     } else {
-        "--format=%H%x00%s%x00%x00%an%x00%ad%x00%D%x00%P"
+        "--format=%H%x00%s%x00%x00%an%x00%cd%x00%D%x00%P"
     };
-    let output = git.text(&[
+    let output = git.history_text(&[
         "log",
         "--topo-order",
         "-z",
         "--no-show-signature",
-        "--date=format:%Y-%m-%d %H:%M:%S",
+        "--date=format-local:%Y-%m-%d %H:%M:%S",
         format,
         &format!("--skip={skip}"),
         &format!("--max-count={limit}"),
@@ -79,7 +92,25 @@ fn log(
         &revision,
         "--",
     ])?;
-    parse_commits(&output)
+    let mut commits=parse_commits(&output)?;
+    restore_boundary_parents(git,&mut commits)?;Ok(commits)
+}
+
+/// Without path simplification, only apparent roots can hide parents at a shallow boundary.
+/// Preserve log's real parent headers for other rows and avoid an extra process on ordinary pages.
+fn restore_boundary_parents(git:&Git,commits:&mut [Commit])->Result<(),Failure>{
+    let ids=commits.iter().filter(|commit|commit.parents.is_empty()).map(|commit|commit.oid.clone()).collect::<Vec<_>>();
+    let parents=git.commit_parents(&ids)?;
+    for commit in commits.iter_mut().filter(|commit|commit.parents.is_empty()) {
+        commit.parents=parents.get(&commit.oid).cloned().ok_or_else(||failure("提交缺少父关系"))?;
+    }
+    Ok(())
+}
+
+/// Path-limited walks and shallow boundaries must not rewrite domain parent identities.
+fn restore_parents(git:&Git,commits:&mut [Commit])->Result<(),Failure>{
+    let parents=git.commit_parents(&commits.iter().map(|commit|commit.oid.clone()).collect::<Vec<_>>())?;
+    for commit in commits {commit.parents=parents.get(&commit.oid).cloned().ok_or_else(||failure("提交缺少父关系"))?;}Ok(())
 }
 
 /// Decode the shared bounded log format for sequential pages and sparse object batches.
@@ -117,7 +148,8 @@ pub(super) fn detail(git: &Git, reference: &str, parent: usize) -> Result<Commit
         "diff-tree",
         "--no-commit-id",
         "--name-status",
-        "--no-renames",
+        "--find-renames=50%",
+        "-l1000",
         "-r",
         "-z",
     ];
@@ -148,19 +180,8 @@ pub(super) fn pair(
     reference: &str,
     parent: usize,
 ) -> Result<(String, Option<String>), Failure> {
-    let revision = single_revision(reference)?;
-    let output = git.text(&[
-        "log",
-        "--no-show-signature",
-        "--max-count=1",
-        "--format=%H %P",
-        "--end-of-options",
-        &revision,
-        "--",
-    ])?;
-    let mut objects = output.split_whitespace();
-    let oid = objects.next().ok_or_else(|| failure("提交不存在"))?;
-    let parents: Vec<_> = objects.collect();
+    let oid = git.commit(reference)?;
+    let parents=git.commit_parents(&[oid.clone()])?.remove(&oid).ok_or_else(||failure("提交不存在"))?;
     let baseline = if parents.is_empty() {
         if parent != 0 {
             return Err(failure("首提交没有父提交"));
@@ -198,10 +219,21 @@ pub(super) fn changed_files(output: &str) -> Result<Vec<ChangedFile>, Failure> {
     let mut files = Vec::new();
     while let Some(status) = fields.next().filter(|value| !value.is_empty()) {
         let path = fields.next().ok_or_else(|| failure("Git 文件列表不完整"))?;
+        let (old_path,path)=if status.starts_with(['R','C']) {
+            (Some(path.to_owned()),fields.next().ok_or_else(||failure("Git 改名记录不完整"))?)
+        }else{(None,path)};
         files.push(ChangedFile {
+            old_path,
             path: path.into(),
             status: status.into(),
         });
     }
     Ok(files)
+}
+
+/// Reuse Git's bounded pairwise recognition for a later lazily selected historical file.
+pub(super) fn previous_path(git:&Git,oid:&str,baseline:Option<&str>,path:&str)->Result<Option<String>,Failure>{
+    let Some(baseline)=baseline else{return Ok(None);};
+    let output=git.text(&["diff-tree","--no-commit-id","--name-status","--find-renames=50%","-l1000","-r","-z",baseline,oid,"--"])?;
+    Ok(changed_files(&output)?.into_iter().find(|file|file.path==path).and_then(|file|file.old_path))
 }

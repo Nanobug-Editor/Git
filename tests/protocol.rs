@@ -157,9 +157,9 @@ fn bundled_preview_transport_round_trips_compact_rows_and_preserves_detail_on_ov
         MAX_DIFF_REPLY_BYTES, TextVersion};
     let detail = CommitDetail { commit: Commit { oid: "a".repeat(40), subject: "selected".into(),
         message: "full message".into(), author: "Author".into(), time: "now".into(), references: String::new(), parents: vec![] },
-        parent: 0, files: vec![ChangedFile { path: "first.rs".into(), status: "A".into() }] };
+        parent: 0, files: vec![ChangedFile { old_path:None, path: "first.rs".into(), status: "A".into() }] };
     let text = "line\n".repeat(20_000);
-    let mut diff = FileDiff { path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
+    let mut diff = FileDiff { old_path:None, path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
         old: TextVersion { binary: None, text: text.clone(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text, exists: true, mode: "100644".into() }, version: "v".into(),
         rows: (0..20_000).map(|line| DiffRow { new: Some(line), old: Some(line), kind: nanobug_git_plugin::protocol::ChangeKind::Equal, change: None }).collect(), changes: vec![] };

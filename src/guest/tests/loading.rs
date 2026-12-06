@@ -22,13 +22,13 @@ fn detail() -> CommitDetail {
     CommitDetail { commit: Commit { oid: "a".repeat(40), subject: "change".into(),
         message: "change".into(), author: "User".into(), time: "now".into(),
         references: "".into(), parents: vec!["b".repeat(40)] }, parent: 0,
-        files: vec![ChangedFile { path: "z.rs".into(), status: "M".into() },
-            ChangedFile { path: "src/nested/a.rs".into(), status: "A".into() }] }
+        files: vec![ChangedFile { old_path:None, path: "z.rs".into(), status: "M".into() },
+            ChangedFile { old_path:None, path: "src/nested/a.rs".into(), status: "A".into() }] }
 }
 
 /// Return a small valid paired document for the automatically selected file.
 fn diff() -> FileDiff {
-    FileDiff { path: "src/nested/a.rs".into(), source: DiffSource::History { commit: "a".repeat(40), parent: 0 },
+    FileDiff { old_path:None, path: "src/nested/a.rs".into(), source: DiffSource::History { commit: "a".repeat(40), parent: 0 },
         old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let value = 1;\n".into(), exists: true, mode: "100644".into() },
         version: "one".into(), rows: vec![], changes: vec![] }
@@ -257,7 +257,7 @@ fn opening_history_publishes_complete_detail_layout_before_any_service_reply() {
     assert!(!initial.panes.iter().any(|pane| pane.id == "loading"));
     assert_eq!(initial.focus.as_deref(), Some("files"));
     let layout = serde_json::to_value(&initial.layout).unwrap();
-    let expanded = &layout["children"][1]["node"]["child"];
+    let expanded = &layout["children"][1]["node"]["child"]["children"][1]["node"];
     assert_eq!(expanded["type"], "expanded_row");
     assert_eq!(expanded["child"]["type"], "split");
     assert!(initial.panes.iter().any(|pane| pane.id == "history-next" && matches!(&pane.content,

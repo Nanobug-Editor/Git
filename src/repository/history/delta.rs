@@ -65,13 +65,15 @@ pub(in crate::repository) fn switch(
     }
     let more = entries.len() > HISTORY_PAGE_SIZE;
     entries.truncate(HISTORY_PAGE_SIZE);
+    let actual=git.commit_parents(&entries.iter().map(|entry|entry.oid.clone()).collect::<Vec<_>>())?;
+    for entry in &mut entries {entry.parents=actual.get(&entry.oid).cloned().ok_or_else(||failure("提交缺少父关系"))?;}
     let known: BTreeSet<_> = known.iter().map(String::as_str).collect();
     let missing: Vec<_> = entries
         .iter()
         .filter(|entry| !known.contains(entry.oid.as_str()))
         .map(|entry| entry.oid.as_str())
         .collect();
-    let commits = if missing.is_empty() {
+    let mut commits = if missing.is_empty() {
         vec![]
     } else {
         // OIDs come from Git above: branch movement cannot redirect this second read.
@@ -80,14 +82,15 @@ pub(in crate::repository) fn switch(
             "--no-walk=unsorted",
             "-z",
             "--no-show-signature",
-            "--date=format:%Y-%m-%d %H:%M:%S",
-            "--format=%H%x00%s%x00%x00%an%x00%ad%x00%D%x00%P",
+            "--date=format-local:%Y-%m-%d %H:%M:%S",
+            "--format=%H%x00%s%x00%x00%an%x00%cd%x00%D%x00%P",
             "--end-of-options",
         ];
         args.extend(missing);
         args.push("--");
-        parse_commits(&git.text(&args)?)?
+        parse_commits(&git.history_text(&args)?)?
     };
+    for commit in &mut commits {commit.parents=actual.get(&commit.oid).cloned().ok_or_else(||failure("提交缺少父关系"))?;}
     Ok(Reply::HistoryDelta {
         entries,
         commits,

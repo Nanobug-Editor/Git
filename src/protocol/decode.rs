@@ -6,6 +6,16 @@ use serde::{Deserializer, de::Error};
 /// All reply kinds share field types; decode each payload once regardless of JSON field order.
 #[derive(Deserialize)]
 struct Fields {
+    blame:Option<BlameData>,
+    query:Option<HistoryQuery>,
+    review:Option<HistoricalMerge>,
+    base:Option<String>,tip:Option<String>,
+    file_paths:Option<std::collections::BTreeMap<String,String>>,
+    candidates:Option<Vec<HistoryTarget>>,
+    visible:Option<bool>,
+    boundaries:Option<Vec<String>>,
+    projection: Option<std::collections::BTreeMap<String,Vec<String>>>,
+    history_snapshot: Option<HistorySnapshot>,
     /// Per-command reasons published by a readonly, fixed-target menu applicability query.
     disabled:Option<std::collections::BTreeMap<String,String>>,
     plan:Option<RewritePlan>,
@@ -82,6 +92,10 @@ impl<'de> Deserialize<'de> for Reply {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let fields = Fields::deserialize(deserializer)?;
         Ok(match fields.kind.as_str() {
+            "blame"=>Self::Blame{blame:required(fields.blame,"blame")?},
+            "prepared_history"=>Self::PreparedHistory{query:required(fields.query,"query")?},
+            "history_merge_review"=>Self::HistoryMergeReview{review:required(fields.review,"review")?},
+            "history_location"=>Self::HistoryLocation{candidates:required(fields.candidates,"candidates")?,visible:required(fields.visible,"visible")?},
             "menu_eligibility"=>Self::MenuEligibility{disabled:required(fields.disabled,"disabled")?},
             "worktree_created"=>Self::WorktreeCreated{path:required(fields.path,"path")?,message:required(fields.message,"message")?},
             "rewrite_plan"=>Self::RewritePlan{plan:required(fields.plan,"plan")?},
@@ -92,6 +106,7 @@ impl<'de> Deserialize<'de> for Reply {
             "preservations"=>Self::Preservations{records:required(fields.records,"records")?},
             "file_plan"=>Self::FilePlan{file_operation:required(fields.file_operation,"file_operation")?},
             "local_files" => Self::LocalFiles{revision:required(fields.revision,"revision")?,files:required(fields.files,"files")?},
+            "tree_files" => Self::TreeFiles{base:required(fields.base,"base")?,tip:required(fields.tip,"tip")?,files:required(fields.files,"files")?},
             "patch" => Self::Patch{text:required(fields.text,"text")?},
             "related" => Self::Related{targets:required(fields.targets,"targets")?},
             "revision_tree" => Self::RevisionTree{revision:required(fields.revision,"revision")?,path:required(fields.path,"path")?,entries:required(fields.tree_entries,"tree_entries")?,more:required(fields.more,"more")?},
@@ -139,6 +154,13 @@ impl<'de> Deserialize<'de> for Reply {
                 diff: fields.diff,
                 diff_error: fields.diff_error,
                 message: required(fields.message, "message")?,
+            },
+            "query_history" => Self::QueryHistory {
+                file_paths:fields.file_paths.unwrap_or_default(),
+                boundaries:fields.boundaries.unwrap_or_default(),
+                projection: fields.projection.unwrap_or_default(),
+                history_snapshot: required(fields.history_snapshot, "history_snapshot")?,
+                commits: required(fields.commits, "commits")?, more: required(fields.more, "more")?,
             },
             "history" => Self::History {
                 commits: required(fields.commits, "commits")?,

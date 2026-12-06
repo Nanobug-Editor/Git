@@ -83,7 +83,8 @@ fn expanded_footer_keeps_up_to_three_next_history_rows_and_root_has_no_footer() 
     assert!(!root.panes.iter().any(|pane| pane.id == "history-next"));
     let Layout::Split { children, .. } = &root.layout else { panic!("root split") };
     let Layout::Frame { child, .. } = &children[1].node else { panic!("history frame") };
-    assert!(matches!(child.as_ref(), Layout::ExpandedRow { next: None, .. }));
+    let Layout::Split{children,..}=child.as_ref()else{panic!("history toolbar and content")};
+    assert!(matches!(&children[1].node, Layout::ExpandedRow { next: None, .. }));
     assert!(rows(&root, "history-summary")[0].graph.as_ref().unwrap().outgoing.is_empty());
 }
 
@@ -190,7 +191,7 @@ fn page_edge_expansion_loads_the_adjacent_row_and_updates_hidden_history() {
     let appended = response(&mut state, token, Reply::HistoryPreview { diff: None, diff_error: None,
         commits: Some(vec![commit("side", &["root"]), commit("root", &[])]), more: false, history_error: None,
         detail: CommitDetail { commit: edge, parent: 0,
-            files: vec![ChangedFile { path: "file.rs".into(), status: "M".into() }] },
+            files: vec![ChangedFile { old_path:None, path: "file.rs".into(), status: "M".into() }] },
     });
     assert!(appended.services.is_empty(), "the native callback cannot schedule nested requests");
     assert_eq!(state.selected["files"], "file.rs");
@@ -253,7 +254,7 @@ fn page_edge_failure_notice_survives_bundled_preview() {
     let failed = response(&mut state, opened.services[0].token, Reply::HistoryPreview { diff: None, diff_error: None,
         commits: None, more: false, history_error: Some("page unavailable".into()),
         detail: CommitDetail { commit: commit("edge", &["root"]), parent: 0,
-            files: vec![ChangedFile { path: "file.rs".into(), status: "M".into() }] },
+            files: vec![ChangedFile { old_path:None, path: "file.rs".into(), status: "M".into() }] },
     });
     assert!(failed.services.is_empty());
     let panel = failed.surface.unwrap().panel.unwrap();

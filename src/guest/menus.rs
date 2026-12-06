@@ -4,6 +4,7 @@ use nanobug_plugin_sdk::panel::{ContextMenu, ContextMenuEntry as Entry, MenuAnch
 
 /// Each catalog capability names its delivery ticket; unimplemented entries remain explicit.
 pub(super) const CAPABILITIES: &[(&str, u8)] = &[
+    ("compare-base",13),("compare-trees",13),
     ("checkout",4), ("create-branch",5), ("rename",5), ("create-tag",5), ("delete",6),
     ("compare",7), ("repository",8), ("parent",9), ("child",9), ("browser",9), ("patch",10),
     ("work-diff",11), ("worktree",32), ("checkout-rebase",20), ("rebase",19), ("merge",18),
@@ -150,6 +151,7 @@ impl State {
         let text = target["commits"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
         let mut items = vec![item("root:copy", "复制修订号", MenuKind::Action { action:"@clipboard".into(),argument:json!({"text":text}) })];
         for (command,label,group) in [
+            ("compare-base","设置为比较基准 A",0),("compare-trees","与比较基准 A 比较",0),
             ("patch","创建补丁…",0), ("cherry-pick","优选",0),
             ("checkout","签出修订…",1), ("repository","在修订版中显示仓库",0), ("work-diff","与本地比较",0),
             ("reset","将当前分支重置到此处…",2), ("revert","还原提交",0), ("undo","撤消提交…",0),
@@ -182,6 +184,10 @@ impl State {
             }
             items.push(self.entry("root",command,label.into(),target));
         }
+        items.push(item("root:dim-merges", if self.dim_merges { "取消淡化合并提交" } else { "淡化合并提交" },
+            MenuKind::Action { action: "context-command".into(), argument: json!({"command":"dim-merges"}) }));
+        items.push(item("root:history-jump","定位提交…",MenuKind::Action{action:"history-jump".into(),argument:Value::Null}));
+        items.push(item("root:history-graph","历史图形选项…",MenuKind::Action{action:"history-graph".into(),argument:Value::Null}));
         tree.levels.insert("root".into(),MenuLevel{title:String::new(),items});
     }
 
@@ -189,7 +195,7 @@ impl State {
     fn entry(&self, level:&str, command:&str, label:String, target:&Value) -> Entry {
         let ticket = CAPABILITIES.iter().find(|(name,_)| *name == command).unwrap().1;
         let class = target["class"].as_str().unwrap_or("");
-        let implemented = matches!(command,"create-branch"|"create-tag"|"rename"|"push"|"delete"|"compare"|"repository"|"parent"|"child"|"patch"|"work-diff")
+        let implemented = matches!(command,"compare-base"|"compare-trees"|"create-branch"|"create-tag"|"rename"|"push"|"delete"|"compare"|"repository"|"parent"|"child"|"patch"|"work-diff")
             || command=="checkout" && matches!(class,"local"|"remote"|"tag"|"commit")
             || matches!(command,"merge"|"rebase"|"checkout-rebase"|"update"|"pull-merge"|"pull-rebase"|"push-until"|"reset"|"undo"|"cherry-pick"|"revert"|"interactive-rebase"|"edit-message"|"drop"|"squash-commits"|"fixup"|"squash-into"|"worktree") && target["head"].is_string();
         let busy = self.recovery_required || self.cached_mutable || self.pending.values().any(|pending| work::is_write(&pending.operation));
@@ -200,6 +206,7 @@ impl State {
         entry.enabled = implemented && !busy;
         entry.disabled_reason = (!entry.enabled).then(|| if busy { "仓库状态尚未就绪或操作未完成".into() }
             else { format!("后端能力尚未接入（工单 {ticket:02}）") });
+        if command=="compare-trees"&&self.comparison_base.is_none(){entry.enabled=false;entry.disabled_reason=Some("请先选择一个提交作为比较基准 A".into());}
         if class=="commit" && target["commits"].as_array().is_some_and(|ids|ids.len()!=1)
             && !matches!(command,"patch"|"cherry-pick"|"revert"|"drop"|"squash-commits") {
             entry.enabled=false;entry.disabled_reason=Some("此操作需要选择一个提交".into());
@@ -207,7 +214,7 @@ impl State {
         if command=="undo"&&target["commits"][0]!=target["head"]{entry.enabled=false;entry.disabled_reason=Some("只能撤消当前分支的末次提交".into());}
         if matches!(command,"fixup"|"squash-into")&&self.selections.is_empty(){entry.enabled=false;entry.disabled_reason=Some("先在待提交改动中勾选文件或改动行".into());}
         if command=="revert"&&target["commits"].as_array().is_some_and(|ids|ids.iter().any(|oid|self.history.iter().any(|commit|Some(commit.oid.as_str())==oid.as_str()&&commit.parents.len()>1))){entry.enabled=false;entry.disabled_reason=Some("不能还原合并提交".into());}
-        if self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) && !matches!(command,"compare"|"repository"|"parent"|"child"|"browser"|"patch"|"work-diff") {entry.enabled=false;entry.disabled_reason=Some("请先完成或中止正在进行的 Git 操作".into());}
+        if self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) && !matches!(command,"compare-base"|"compare-trees"|"compare"|"repository"|"parent"|"child"|"browser"|"patch"|"work-diff") {entry.enabled=false;entry.disabled_reason=Some("请先完成或中止正在进行的 Git 操作".into());}
         if class=="commit" && guarded(command) {
             if target["eligibility"].is_null(){entry.enabled=false;entry.disabled_reason=Some("正在检查提交适用条件".into());}
             else if let Some(reason)=target["eligibility"][command].as_str(){entry.enabled=false;entry.disabled_reason=Some(reason.into());}
@@ -233,6 +240,7 @@ impl State {
         let command=payload["command"].as_str().unwrap_or("");
         self.context_menu=None;
         self.focus(&source);
+        if command=="dim-merges" { self.dim_merges=!self.dim_merges; return None; }
         let Some(snapshot)=&self.snapshot else { return None; };
         if target["root"]!=snapshot.root || target["head"]!=json!(snapshot.head) || target["branch"]!=json!(snapshot.branch)
             || target["reference"].get("name").and_then(Value::as_str).is_some_and(|name|
@@ -242,6 +250,8 @@ impl State {
         let reference=&target["reference"];
         let name=reference["display"].as_str().unwrap_or("");
         let oid=reference["oid"].as_str().or_else(|| target["commits"][0].as_str()).unwrap_or("");
+        if command=="compare-base" {self.comparison_base=Some(oid.into());self.message=format!("已设置比较基准 A：{}",&oid[..oid.len().min(8)]);return None;}
+        if command=="compare-trees" {return self.start_tree_compare(self.comparison_base.clone()?,oid.into());}
         if command=="preservations"{return Some(json!({"kind":"preservations"}));}
         if command=="resume-fixup"{return Some(json!({"kind":"resume_fixup"}));}
         if command=="change-sets"{
@@ -254,7 +264,14 @@ impl State {
                 "operation":{"kind":"export_patch","commits":target["commits"],"base":"","reverse":false,"encoding":"UTF-8","destination":null,"overwrite":false,"_clipboard":false}}));
         }
         if command=="repository" {return self.browse_revision(oid.into());}
-        if command=="work-diff" {return self.start_local_compare(oid.into());}
+        if command=="work-diff" {
+            if target["class"]=="commit"&&let Some(query)=&self.history_query&&query.query.filters().paths.len()==1 {
+                let current=query.query.filters().paths[0].clone();
+                let historical=self.history_paths.get(oid).cloned().unwrap_or_else(||current.clone());
+                return self.start_file_compare(oid.into(),Some(current),Some(historical));
+            }
+            return self.start_local_compare(oid.into());
+        }
         if matches!(command,"parent"|"child"){return Some(json!({"kind":"related","commit":oid,"children":command=="child"}));}
         if command=="compare" {
             let Some(base)=target["head"].as_str() else{self.message="当前分支尚无提交，无法比较。".into();return None;};

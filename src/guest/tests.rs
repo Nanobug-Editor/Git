@@ -13,6 +13,7 @@ mod working;
 mod publication;
 mod file_changes;
 mod menus;
+mod investigation;
 
 fn input(event: PluginEvent, draft: &str) -> Input {
     serde_json::from_value(json!({"event":event,"document":null,"settings":{"git-path":"C:/Git/git.exe"},"draft":draft})).unwrap()
@@ -140,7 +141,7 @@ fn feedback_uses_revisioned_notices_without_content_status_rows() {
 #[test]
 fn diff_content_references_are_small_and_reset_when_panes_disappear() {
     let mut state = State { opened: true, page: Page::Work, ..State::default() };
-    state.diff = Some(FileDiff { path: "large.rs".into(), source: DiffSource::Unstaged,
+    state.diff = Some(FileDiff { old_path:None, path: "large.rs".into(), source: DiffSource::Unstaged,
         old: TextVersion { binary: None, text: "let before = 1;\n".repeat(20_000), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let after = 2;\n".repeat(20_000), exists: true, mode: "100644".into() },
         version: "v1".into(), rows: vec![], changes: vec![] });
@@ -221,7 +222,7 @@ fn prompt_and_merge_lock_declarations_always_match_visible_editors() {
 #[test]
 fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
     let mut state = State::default();
-    let diff = FileDiff { path:"sub/file.txt".into(), source:DiffSource::Unstaged,
+    let diff = FileDiff { old_path:None, path:"sub/file.txt".into(), source:DiffSource::Unstaged,
         new:TextVersion { binary: None, text:"fresh\n".into(), exists:true, mode:"100644".into() },
         old:TextVersion { binary: None, text:"base\n".into(), exists:true, mode:"100644".into() }, version:"v2".into(), rows:vec![], changes:vec![] };
     deliver(&mut state, &json!({"kind":"refresh"}), Reply::Refreshed { snapshot:snapshot(), diff:Some(diff), diff_error:None }, None);
@@ -244,10 +245,10 @@ fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
 #[test]
 fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
     let mut state = State { opened:true, page:Page::Detail, ..State::default() };
-    state.diff = Some(FileDiff { path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
+    state.diff = Some(FileDiff { old_path:None, path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
         new:TextVersion { binary: None, text:"new".into(), exists:true, mode:"100644".into() },
         old:TextVersion { binary: None, text:"old".into(), exists:true, mode:"100644".into() }, version:"v".into(), rows:vec![], changes:vec![] });
-    let detail = CommitDetail { commit:Commit { oid:"merge".into(), subject:"Merged".into(), message:"Merged".into(), author:"User".into(), time:"now".into(), references:"".into(), parents:vec!["first-parent".into(),"second-parent".into()] }, parent:1, files:vec![ChangedFile { path:"file.txt".into(), status:"M".into() }] };
+    let detail = CommitDetail { commit:Commit { oid:"merge".into(), subject:"Merged".into(), message:"Merged".into(), author:"User".into(), time:"now".into(), references:"".into(), parents:vec!["first-parent".into(),"second-parent".into()] }, parent:1, files:vec![ChangedFile { old_path:None, path:"file.txt".into(), status:"M".into() }] };
     state.detail = Some(detail.clone());
     state.menu = Some(Menu { title:"Parents".into(), items:vec![], on_close:None });
     let mut diff = state.diff.clone().unwrap();
@@ -279,10 +280,11 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     let outer = &wire["children"][1]["node"];
     assert_eq!(outer["type"], "frame", "opening a commit must retain the enclosing history window, including while loading");
     assert_eq!(outer["title"], "提交历史");
-    assert_eq!(outer["child"]["type"], "expanded_row");
-    assert_eq!(outer["child"]["row"], "history-summary");
-    assert!(outer["child"]["next"].is_null());
-    assert_eq!(outer["child"]["child"]["type"], "split");
+    let expanded=&outer["child"]["children"][1]["node"];
+    assert_eq!(expanded["type"], "expanded_row");
+    assert_eq!(expanded["row"], "history-summary");
+    assert!(expanded["next"].is_null());
+    assert_eq!(expanded["child"]["type"], "split");
     assert!(state.message.is_empty(), "detail loading must not reserve a status row");
     let summary = panel.panes.iter().find(|pane| pane.id == "history-summary").unwrap();
     let summary = serde_json::to_value(&summary.content).unwrap();
@@ -295,7 +297,7 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     assert_eq!(summary["rows"][0]["columns"][4]["text"], commit.time);
     assert_eq!(summary["rows"][0]["graph"], graph);
     let detail = CommitDetail { commit, parent: 0,
-        files: vec![ChangedFile { path: "src/file.rs".into(), status: "M".into() }] };
+        files: vec![ChangedFile { old_path:None, path: "src/file.rs".into(), status: "M".into() }] };
     state.handle(input(PluginEvent::Ui { action:"escape".into(), argument:json!({"focus":"history-summary"}) }, ""));
     deliver(&mut state, &json!({"kind":"commit_detail"}), Reply::CommitDetail { detail: detail.clone() }, None);
     assert_eq!(state.panel().focus.as_deref(), Some("history"), "a late detail result must not reopen or steal the collapsed history focus");
@@ -306,7 +308,7 @@ fn historical_commit_expands_inside_history_and_collapses_to_the_same_selection(
     let panel = state.handle(input(PluginEvent::Ui { action:"open-file".into(),
         argument:json!({"pane":"files", "id":"src/file.rs"}) }, "")).surface.unwrap().panel.unwrap();
     let layout = serde_json::to_value(&panel.layout).unwrap();
-    let details = &layout["children"][1]["node"]["child"]["child"];
+    let details = &layout["children"][1]["node"]["child"]["children"][1]["node"]["child"];
     assert_eq!(details["type"], "split");
     assert_eq!(details["axis"], "horizontal");
     assert!(panel.panes.iter().any(|pane| pane.id == "message" && matches!(&pane.content,

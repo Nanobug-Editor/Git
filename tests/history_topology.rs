@@ -30,6 +30,70 @@ struct Dag {
     unrelated: String,
 }
 
+/// A project inside a repository must not confuse a captured file with a root-level namesake.
+#[test]
+fn nested_project_history_lines_and_blame_use_captured_absolute_path() {
+    use nanobug_git_plugin::protocol::{HistoryQuery,HistoryFilters};
+    let dag=Dag::new();let root=dag.directory.path();dag.git(&["reset","--hard","main"]);
+    std::fs::create_dir(root.join("nested")).unwrap();
+    std::fs::write(root.join("same.txt"),"wrong root file\n").unwrap();
+    dag.git(&["add","same.txt"]);dag.git(&["commit","-m","root namesake"]);
+    std::fs::write(root.join("nested/same.txt"),"correct nested file\n").unwrap();
+    dag.git(&["add","nested/same.txt"]);dag.git(&["commit","-m","nested birth"]);
+    let expected=dag.git(&["rev-parse","HEAD"]);let path=root.join("nested/same.txt").to_string_lossy().into_owned();
+    let query=HistoryQuery::References{references:vec!["HEAD".into()],filters:HistoryFilters{paths:vec![path.clone()],follow_renames:true,..Default::default()}};
+    let Reply::QueryHistory{commits,history_snapshot,..}=request(&root.join("nested"),&dag.executable,Operation::QueryHistory{query,snapshot:None,skip:0,limit:100}).result.unwrap()else{panic!("query")};
+    assert_eq!(commits.iter().map(|row|row.oid.as_str()).collect::<Vec<_>>(),[expected.as_str()]);
+    assert_eq!(history_snapshot.query.filters().paths,["nested/same.txt"]);
+    let Reply::PreparedHistory{query}=request(&root.join("nested"),&dag.executable,Operation::PrepareLineHistory{revision:"HEAD".into(),path:path.clone(),lines:[0,1],text:Some("correct nested file\n".into())}).result.unwrap()else{panic!("lines")};
+    assert_eq!(query.filters().paths,["nested/same.txt"]);
+    let Reply::Blame{blame}=request(&root.join("nested"),&dag.executable,Operation::Blame{revision:"HEAD".into(),path,text:None}).result.unwrap()else{panic!("blame")};
+    assert_eq!(blame.rows[0].oid.as_deref(),Some(expected.as_str()));
+    assert!(dag.git(&["status","--porcelain"]).is_empty());
+}
+
+/// File identities are unioned per selected root; page order and locate membership share that union.
+#[test]
+fn rename_history_unions_independent_branches_without_crossing_file_births() {
+    use nanobug_git_plugin::protocol::{HistoryQuery,HistoryFilters};
+    let dag=Dag::new();let root=dag.directory.path();dag.git(&["reset","--hard","main"]);
+    std::fs::write(root.join("old.txt"),"retained contents\n").unwrap();dag.git(&["add","."]);dag.git(&["commit","-m","file birth"]);
+    let birth=dag.git(&["rev-parse","HEAD"]);dag.git(&["branch","codex/other"]);
+    dag.git(&["mv","old.txt","new.txt"]);dag.git(&["commit","-m","rename main"]);let main=dag.git(&["rev-parse","HEAD"]);
+    dag.git(&["checkout","codex/other"]);dag.git(&["mv","old.txt","new.txt"]);dag.git(&["commit","-m","rename side"]);let side=dag.git(&["rev-parse","HEAD"]);
+    let query=HistoryQuery::References{references:vec![main.clone(),side.clone()],filters:HistoryFilters{paths:vec!["new.txt".into()],follow_renames:true,..Default::default()}};
+    let Reply::QueryHistory{commits,history_snapshot,more,..}=request(root,&dag.executable,Operation::QueryHistory{query:query.clone(),snapshot:None,skip:0,limit:2}).result.unwrap()else{panic!("page")};
+    assert!(more);assert_eq!(commits.len(),2);
+    let Reply::QueryHistory{commits:tail,..}=request(root,&dag.executable,Operation::QueryHistory{query:query.clone(),snapshot:Some(history_snapshot.clone()),skip:2,limit:2}).result.unwrap()else{panic!("tail")};
+    assert_eq!(tail[0].oid,birth);
+    let Reply::HistoryLocation{visible,..}=request(root,&dag.executable,Operation::LocateHistory{value:birth,query,snapshot:Some(history_snapshot)}).result.unwrap()else{panic!("locate")};assert!(visible);
+}
+
+/// Readonly attribution traverses a rename and rejects the root without modifying repository state.
+#[test]
+fn blame_previous_uses_real_renamed_parent_and_explicit_replacement_candidates() {
+    let dag=Dag::new();let root=dag.directory.path();dag.git(&["reset","--hard","main"]);
+    std::fs::write(root.join("old.txt"),"alpha\nbeta\ngamma\n").unwrap();dag.git(&["add","."]);dag.git(&["commit","-m","text birth"]);
+    let birth=dag.git(&["rev-parse","HEAD"]);dag.git(&["mv","old.txt","new.txt"]);dag.git(&["commit","-m","rename"]);
+    let rename=dag.git(&["rev-parse","HEAD"]);
+    let Reply::Blame{blame}=request(root,&dag.executable,Operation::BlamePrevious{commit:rename,path:"new.txt".into(),line:1,parent:None}).result.unwrap()else{panic!("predecessor")};
+    assert_eq!(blame.path,"old.txt");assert_eq!(blame.revision,birth);assert_eq!(blame.focus_line,1);
+    std::fs::write(root.join("new.txt"),"replacement\n").unwrap();dag.git(&["add","."]);dag.git(&["commit","-m","replace lines"]);
+    let tip=dag.git(&["rev-parse","HEAD"]);let digest=dag.git(&["status","--porcelain"]);
+    let Reply::Choices{choices,..}=request(root,&dag.executable,Operation::BlamePrevious{commit:tip.clone(),path:"new.txt".into(),line:0,parent:None}).result.unwrap()else{panic!("candidates")};assert_eq!(choices.len(),3);
+    assert!(request(root,&dag.executable,Operation::BlamePrevious{commit:dag.root.clone(),path:"new.txt".into(),line:0,parent:None}).result.is_err());
+    assert_eq!(dag.git(&["rev-parse","HEAD"]),tip);assert_eq!(dag.git(&["status","--porcelain"]),digest);
+}
+
+#[test]
+fn local_comparison_discovers_unsaved_only_files_without_saving_them() {
+    let dag=Dag::new();let root=dag.directory.path();dag.git(&["reset","--hard","main"]);
+    std::fs::write(root.join("draft.txt"),"disk\n").unwrap();dag.git(&["add","."]);dag.git(&["commit","-m","file"]);
+    let documents=BTreeMap::from([(root.join("draft.txt").to_string_lossy().into_owned(),nanobug_git_plugin::protocol::text_stamp("unsaved\n"))]);
+    let Reply::LocalFiles{files,..}=request(root,&dag.executable,Operation::CompareLocal{revision:"HEAD".into(),path:None,historical_path:None,documents}).result.unwrap()else{panic!("local")};
+    assert_eq!(files.len(),1);assert_eq!(files[0].path,"draft.txt");assert_eq!(std::fs::read_to_string(root.join("draft.txt")).unwrap(),"disk\n");assert!(dag.git(&["status","--porcelain"]).is_empty());
+}
+
 impl Dag {
     /// Create a true merge DAG with a root dated later than both of its descendant branches.
     fn new() -> Self {
@@ -108,6 +172,18 @@ impl Dag {
         };
         (commits, more)
     }
+}
+
+/// Execute a fixture command, rejecting failed Git operations before consuming their output.
+#[test]
+fn shallow_query_preserves_true_parent_objects_and_marks_traversal_boundary() {
+    use nanobug_git_plugin::protocol::{HistoryQuery,HistoryFilters};
+    let dag=Dag::new();let clone=tempfile::tempdir().unwrap();
+    command_output(Command::new(&dag.executable).args(["clone","--no-local","--depth=1",dag.directory.path().to_str().unwrap(),clone.path().to_str().unwrap()]));
+    let response=request(clone.path(),&dag.executable,Operation::QueryHistory{query:HistoryQuery::All{filters:HistoryFilters::default()},snapshot:None,skip:0,limit:100});
+    let Reply::QueryHistory{commits,boundaries,projection,..}=response.result.unwrap() else{panic!("query reply")};
+    assert_eq!(commits.len(),1);assert_eq!(commits[0].parents,[dag.merge]);
+    assert_eq!(boundaries,[dag.head.clone()]);assert!(projection[&dag.head].is_empty());
 }
 
 /// Execute a fixture command, rejecting failed Git operations before consuming their output.

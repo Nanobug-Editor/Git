@@ -16,7 +16,7 @@ const MAX_TEXT_LINES: usize = 50_000;
 
 /// Read the requested old/new pair and attach a freshness fingerprint for selections.
 pub(super) fn read(git: &Git, source: DiffSource, path: &str) -> Result<FileDiff, Failure> {
-    read_with_pair(git, source, path, None)
+    read_with_pair(git, source, path, None, None)
 }
 
 /// Reuse the immutable commit/parent already read for `detail`, avoiding another Git log process.
@@ -25,20 +25,29 @@ pub(super) fn read_detail(git: &Git, detail: &CommitDetail, path: &str) -> Resul
     let baseline = if detail.commit.parents.is_empty() { None } else {
         Some(detail.commit.parents.get(detail.parent).ok_or_else(|| failure("所选父提交不存在"))?.clone())
     };
-    read_with_pair(git, source, path, Some((detail.commit.oid.clone(), baseline)))
+    let old_path=detail.files.iter().find(|file|file.path==path).and_then(|file|file.old_path.clone());
+    read_with_pair(git, source, path, Some((detail.commit.oid.clone(), baseline)),old_path)
 }
 
 /// Build one comparison, optionally reusing a validated immutable history pair from the same request.
-fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(String, Option<String>)>) -> Result<FileDiff, Failure> {
+fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(String, Option<String>)>,mut old_path:Option<String>) -> Result<FileDiff, Failure> {
     checked_path(git, path)?;
     let (old, new, version) = match &source {
-        DiffSource::Local{revision} => (tree(git,&git.commit(revision)?,path)?,worktree(git,path)?,fingerprint(git,path)?),
-        DiffSource::History { commit, parent } => {
+        DiffSource::Local{revision,historical_path} => {
+            let previous=historical_path.as_deref().unwrap_or(path);checked_path(git,previous)?;
+            old_path=historical_path.clone();(tree(git,&git.commit(revision)?,previous)?,worktree(git,path)?,fingerprint(git,path)?)
+        },
+        DiffSource::History { .. }|DiffSource::Trees{..} => {
             let (oid, baseline) = match pair {
                 Some(pair) => pair,
-                None => history::pair(git, commit, *parent)?,
+                None => {let pair=match &source{
+                    DiffSource::History{commit,parent}=>history::pair(git,commit,*parent)?,
+                    DiffSource::Trees{base,tip}=>(git.commit(tip)?,Some(git.commit(base)?)),_=>unreachable!()};
+                    old_path=history::previous_path(git,&pair.0,pair.1.as_deref(),path)?;pair},
             };
-            let (old, new) = history_versions(git, &oid, baseline.as_deref(), path)?;
+            let previous=old_path.as_deref().unwrap_or(path);
+            checked_path(git,previous)?;
+            let (old, new) = history_versions(git, &oid, baseline.as_deref(), path, previous)?;
             // Historical sources are immutable; pending work cannot invalidate their display.
             let mut hash = Sha256::new();
             hash.update(nanobug_comparison::ALGORITHM_ID.as_bytes());
@@ -48,6 +57,7 @@ fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(Strin
             hash.update(baseline.as_deref().unwrap_or("").as_bytes());
             hash.update([0]);
             hash.update(path.as_bytes());
+            hash.update([0]);hash.update(previous.as_bytes());
             (
                 old,
                 new,
@@ -63,6 +73,7 @@ fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(Strin
     };
     let (rows, changes) = if old.binary.is_some()||new.binary.is_some(){(vec![],vec![])}else{align(&old.text, &new.text)};
     Ok(FileDiff {
+        old_path,
         path: path.into(),
         source,
         new,
@@ -74,11 +85,11 @@ fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(Strin
 }
 
 /// Immutable object reads may overlap; mutable index/worktree reads retain their existing order.
-fn history_versions(git: &Git, oid: &str, baseline: Option<&str>, path: &str) -> Result<(TextVersion, TextVersion), Failure> {
+fn history_versions(git: &Git, oid: &str, baseline: Option<&str>, path: &str,previous_path:&str) -> Result<(TextVersion, TextVersion), Failure> {
     let Some(baseline) = baseline else { return Ok((absent(), tree(git, oid, path)?)); };
     std::thread::scope(|scope| {
         let previous = std::thread::Builder::new().name("git-previous-version".into())
-            .spawn_scoped(scope, || tree(git, baseline, path))
+            .spawn_scoped(scope, || tree(git, baseline, previous_path))
             .map_err(|error| failure(format!("无法读取历史文件版本: {error}")))?;
         let current = tree(git, oid, path);
         // Always join before propagating either error; preserve the previous-version error priority.
@@ -142,6 +153,9 @@ pub(super) fn tree(git: &Git, revision: &str, path: &str) -> Result<TextVersion,
         .ok_or_else(|| failure("Git 树条目无效"))?
         .0;
     let fields: Vec<_> = metadata.split_whitespace().collect();
+    if fields.len()==3&&fields[0]=="160000"&&fields[1]=="commit" {
+        return Ok(TextVersion{binary:Some(fields[2].as_bytes().to_vec()),text:String::new(),exists:true,mode:fields[0].into()});
+    }
     if fields.len() != 3 || fields[1] != "blob" {
         return Err(failure("此路径不是可显示的文本文件"));
     }

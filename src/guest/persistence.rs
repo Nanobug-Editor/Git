@@ -3,7 +3,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const DATA: &str = "git.data";
 const NAVIGATION: &str = "git.navigation";
 const DIFF: &str = "git.diff";
@@ -12,11 +12,39 @@ const REPOSITORY: &str = "git.repo";
 const HISTORY_CHUNK_ROWS: usize = 1024;
 const HISTORY_CHUNKS: usize = 60;
 /// Leave space for repository metadata and the current comparison in the shared durable slot.
-const HISTORY_CACHE_BYTES: usize = 12 * 1024 * 1024;
+const HISTORY_CACHE_BYTES: usize = 6 * 1024 * 1024;
+const DATA_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const DIFF_CACHE_BYTES: usize = 3 * 1024 * 1024;
+const REPOSITORY_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const NAVIGATION_CACHE_BYTES: usize = 512 * 1024;
+
+/// Count the actual host JSON string, including escaping, rather than its raw inner payload.
+fn stored_bytes(encoded:&str)->usize {encoded.len()+2+encoded.bytes().filter(|byte|matches!(byte,b'"'|b'\\')).count()}
+
+/// Stop serialization at the budget; do not allocate a huge Value tree just to reject it later.
+fn bounded_json(value:&impl Serialize,limit:usize)->Option<String>{
+    struct Writer {bytes:Vec<u8>,limit:usize}
+    impl std::io::Write for Writer {
+        fn write(&mut self,bytes:&[u8])->std::io::Result<usize>{
+            if self.bytes.len().saturating_add(bytes.len())>self.limit{return Err(std::io::Error::other("checkpoint budget"));}
+            self.bytes.extend_from_slice(bytes);Ok(bytes.len())
+        }
+        fn flush(&mut self)->std::io::Result<()>{Ok(())}
+    }
+    let mut writer=Writer{bytes:Vec::new(),limit};
+    serde_json::to_writer(&mut writer,value).ok()?;String::from_utf8(writer.bytes).ok()
+}
 
 /// Repository data is written only after a data continuation; transient operations are excluded.
 #[derive(Deserialize)]
 struct Data {
+    #[serde(default)] history_offset:usize,
+    #[serde(default)] history_query:Option<HistorySnapshot>,
+    #[serde(default)] history_paths:BTreeMap<String,String>,
+    #[serde(default)] merge_groups:merge_groups::Groups,
+    #[serde(default)] history_review:Option<history_merge::Review>,
+    #[serde(default)] blame:Option<blame::View>,
+    #[serde(default)] blame_trace:blame_trace::Trace,
     version: u32,
     #[serde(default)]
     snapshot: Option<Snapshot>,
@@ -48,6 +76,13 @@ struct Data {
 /// Borrow large values during checkpoint serialization instead of cloning complete text documents.
 #[derive(Serialize)]
 struct DataRef<'a> {
+    history_offset:usize,
+    history_query:&'a Option<HistorySnapshot>,
+    history_paths:&'a BTreeMap<String,String>,
+    merge_groups:&'a merge_groups::Groups,
+    history_review:&'a Option<history_merge::Review>,
+    blame:&'a Option<blame::View>,
+    blame_trace:&'a blame_trace::Trace,
     version: u32,
     history_chunks: usize,
     history_count: usize,
@@ -65,6 +100,11 @@ struct DataRef<'a> {
 /// Navigation checkpoints are cheap enough for ordinary key events and contain no document text.
 #[derive(Deserialize, Serialize)]
 struct Navigation {
+    #[serde(default)] long_edges:bool,
+    #[serde(default)] linear:bool,
+    #[serde(default)] linear_expanded:BTreeSet<String>,
+    #[serde(default)] comparison_base:Option<String>,
+    #[serde(default = "default_dim_merges")] dim_merges: bool,
     #[serde(default)] worktree_parent:String,
     #[serde(default)] last_worktree:Option<String>,
     version: u32,
@@ -85,7 +125,13 @@ struct Navigation {
 struct RepositoryData<S, R> { snapshot: S, references: R }
 
 /// Compact tuples avoid repeating five object field names for every stored graph edge.
-type GraphTuple = (usize, usize, u8, Vec<(usize, usize, u8)>, Vec<(usize, usize, u8)>);
+type Edges=Vec<(usize,usize,u8)>;
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum GraphTuple {
+    Current((usize,usize,u8,Edges,Edges,bool,bool)),
+    Legacy((usize,usize,u8,Edges,Edges)),
+}
 
 /// Old object rows remain readable; new graph tuples decode directly without a Value tree.
 #[derive(Deserialize)]
@@ -120,12 +166,14 @@ impl Serialize for CompactGraph<'_> {
 impl Serialize for CompactGraphRow<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple;
-        let mut row = serializer.serialize_tuple(5)?;
+        let mut row = serializer.serialize_tuple(7)?;
         row.serialize_element(&self.0.lanes)?;
         row.serialize_element(&self.0.node)?;
         row.serialize_element(&self.0.color)?;
         row.serialize_element(&CompactEdges(&self.0.incoming))?;
         row.serialize_element(&CompactEdges(&self.0.outgoing))?;
+        row.serialize_element(&self.0.omitted)?;
+        row.serialize_element(&self.0.shallow)?;
         row.end()
     }
 }
@@ -163,14 +211,15 @@ impl State {
             data.history.clear(); data.history_graph.clear();
             for index in 0..chunks {
                 let Some(Value::String(encoded)) = values.remove(&history_key(index)) else { return None; };
-                checkpoint_sizes.push(encoded.len());
+                checkpoint_sizes.push(stored_bytes(&encoded));
                 let Ok(mut chunk) = serde_json::from_str::<StoredHistoryChunk>(&encoded) else { return None; };
                 if let Some(rows) = chunk.compact_graph {
                     if !chunk.graph.is_empty() { return None; }
                     let edges = |values: Vec<(usize, usize, u8)>| values.into_iter()
                         .map(|(from, to, color)| panel::GraphEdge { from, to, color }).collect();
-                    chunk.graph = rows.into_iter().map(|(lanes, node, color, incoming, outgoing)|
-                        panel::GraphRow { lanes, node, color, incoming: edges(incoming), outgoing: edges(outgoing) }).collect();
+                    chunk.graph = rows.into_iter().map(|row|{
+                        let(lanes,node,color,incoming,outgoing,omitted,shallow)=match row{GraphTuple::Current(row)=>row,GraphTuple::Legacy((a,b,c,d,e))=>(a,b,c,d,e,false,false)};
+                        panel::GraphRow { cuts:vec![],reserved_lanes:0,omitted,shallow, lanes, node, color, incoming: edges(incoming), outgoing: edges(outgoing) }}).collect();
                 }
                 let expected = (data.history_count - index * HISTORY_CHUNK_ROWS).min(HISTORY_CHUNK_ROWS);
                 if chunk.commits.len() != expected || (!chunk.graph.is_empty() && chunk.graph.len() != expected) { return None; }
@@ -187,7 +236,7 @@ impl State {
                 _ => return None,
             };
         }
-        if data.version != VERSION || nav.version != VERSION || snapshot.root.is_empty()
+        if !(1..=VERSION).contains(&data.version) || !(1..=VERSION).contains(&nav.version) || snapshot.root.is_empty()
             || !["local", "remote", "tags", "commit"].contains(&nav.section.as_str())
             || !["local", "remote", "tags"].contains(&nav.reference_section.as_str())
             || (!data.history_graph.is_empty() && data.history_graph.len() != data.history.len())
@@ -202,7 +251,7 @@ impl State {
         let reference_changed = nav.history_ref != data.history_ref;
         let detail_changed = nav.page == Page::Detail && data.detail.as_ref().is_none_or(|detail|
             nav.selected.get("history") != Some(&detail.commit.oid));
-        let mut restored = State { worktree_parent:nav.worktree_parent,last_worktree:nav.last_worktree,persistent_ui: true, cached_mutable: true,
+        let mut restored = State { dim_merges:nav.dim_merges,worktree_parent:nav.worktree_parent,last_worktree:nav.last_worktree,persistent_ui: true, cached_mutable: true,
             page: if nav.page == Page::Merge { Page::History } else { nav.page },
             focus: nav.focus, section: nav.section, reference_section: nav.reference_section,
             commit_expanded: nav.commit_expanded, selected: nav.selected, collapsed: nav.collapsed,
@@ -214,7 +263,14 @@ impl State {
             history_revision: 1, history_more: data.history_more,
             history_ref: data.history_ref, history_tip: data.history_tip, detail: data.detail,
             diff: data.diff,local_compare:data.local_compare,revision_tree:data.revision_tree,range:data.range,
+            history_query:data.history_query,history_offset:data.history_offset,history_paths:data.history_paths,comparison_base:nav.comparison_base,
+            merge_groups:data.merge_groups,history_review:data.history_review,blame:data.blame,blame_trace:data.blame_trace,
             ..State::default() };
+        restored.graph_folds.long_edges=nav.long_edges;
+        restored.linear_folds.enabled=nav.linear;restored.linear_folds.expanded=nav.linear_expanded;
+        if restored.history_query.as_ref().is_some_and(|query|query.repository.replace('\\',"/")!=restored.snapshot.as_ref().unwrap().root.replace('\\',"/")){return None;}
+        if restored.page==Page::Blame&&restored.blame.is_none(){restored.page=Page::History;restored.focus="history".into();}
+        restored.restore_blame_labels();
         if let Some(comparison)=restored.local_compare.as_mut(){
             comparison.selected=restored.selected.get("local-files").cloned().or_else(||comparison.selected.clone());comparison.rebuild();
         }
@@ -240,6 +296,7 @@ impl State {
             restored.diff = None;
         }
         restored.index_history();
+        restored.rebuild_graph_folds();restored.rebuild_linear();
         if restored.page == Page::Detail && restored.detail.is_none() { restored.page = Page::History; }
         if restored.page == Page::Detail {
             if let Some(diff) = restored.diff.as_ref() {
@@ -247,7 +304,9 @@ impl State {
                 if restored.detail.as_ref().is_none_or(|detail| detail.commit.oid != *commit || detail.parent != *parent
                     || !detail.files.iter().any(|file| file.path == diff.path)) { return None; }
                 restored.history_file = Some(HistoryFile { commit: commit.clone(), parent: *parent, path: diff.path.clone() });
-                restored.selected.insert("files".into(), diff.path.clone());
+                restored.selected.insert("files".into(), restored.history_file_row(*parent,&diff.path));
+            } else if let Some((parent,path))=restored.selected.get("files").and_then(|row|restored.history_row_file(row)) {
+                restored.history_file=Some(HistoryFile {commit:restored.detail.as_ref().unwrap().commit.oid.clone(),parent,path});
             }
         }
         let mut panel = restored.panel();
@@ -270,26 +329,43 @@ impl State {
             self.persist_data = false;
             self.checkpoint_history(&mut patch);
             if self.persisted_repository.as_ref() != Some(&self.snapshot_fingerprint) {
-                if let Ok(encoded) = serde_json::to_string(&RepositoryData {
-                    snapshot: self.snapshot.as_ref().unwrap(), references: &self.references }) {
+                if let Some(encoded) = bounded_json(&RepositoryData {
+                    snapshot: self.snapshot.as_ref().unwrap(), references: &self.references },REPOSITORY_CACHE_BYTES/2) {
                     patch.insert(REPOSITORY.into(), Value::String(encoded));
                     self.persisted_repository = Some(self.snapshot_fingerprint.clone());
+                } else {
+                    // Invalidate the previous repository atomically rather than mixing its refs
+                    // with the new investigation when a very large ref set cannot be cached.
+                    patch.insert(REPOSITORY.into(), Value::Null);
                 }
             }
-            let data = DataRef { version: VERSION, history_chunks: self.history_checkpoint_chunks,
+            let data = DataRef { version: VERSION, history_offset:self.history_offset,history_chunks: self.history_checkpoint_chunks,
+                history_query:&self.history_query,history_paths:&self.history_paths,merge_groups:&self.merge_groups,
+                history_review:&self.history_review,blame:&self.blame,blame_trace:&self.blame_trace,
                 history_count: self.history_checkpoint_len,
                 history_builder: (self.history_checkpoint_len == self.history.len()).then_some(self.history_builder.as_ref()).flatten(),
                 history_graph_overflow: self.history_graph_overflow,
                 history_more: self.history_more || self.history_checkpoint_len < self.history.len(),
                 history_ref: self.history_switch.as_deref().unwrap_or(&self.history_ref), history_tip: &self.history_tip,
                 detail: &self.detail,local_compare:&self.local_compare,revision_tree:&self.revision_tree,range:&self.range };
-            if let Ok(data) = serde_json::to_value(data) { patch.insert(DATA.into(), data); }
+            let encoded=bounded_json(&data,DATA_CACHE_BYTES).or_else(||{
+                let review=self.history_review.as_ref().map(history_merge::Review::cold);
+                let blame=self.blame.as_ref().map(blame::View::cold);
+                let trace=self.blame_trace.cold();
+                bounded_json(&DataRef{history_review:&review,blame:&blame,blame_trace:&trace,..data},DATA_CACHE_BYTES)
+            });
+            if let Some(data)=encoded.and_then(|encoded|serde_json::from_str(&encoded).ok()) {patch.insert(DATA.into(),data);}
+            else {
+                // Reject a too-large or incomplete cache atomically; a new instance rebuilds it.
+                patch.insert(DATA.into(),Value::Null);
+                self.message="调查缓存超过容量上限；本次浏览不受影响，重启后将重新读取。".into();self.publish_message();
+            }
             let diff = self.diff.as_ref();
             let identity = diff.map(diff_identity);
             if identity != self.persisted_diff {
                 // A compact JSON string avoids expanding tens of thousands of tuples into Value arrays.
                 let encoded = match diff {
-                    Some(diff) => serde_json::to_string(diff).ok().map(Value::String),
+                    Some(diff) => Some(bounded_json(diff,DIFF_CACHE_BYTES/2).map(Value::String).unwrap_or(Value::Null)),
                     None => Some(Value::Null),
                 };
                 if let Some(encoded) = encoded {
@@ -298,11 +374,17 @@ impl State {
                 }
             }
         }
-        if let Ok(nav) = serde_json::to_value(self.navigation()) {
+        if let Some(nav) = bounded_json(&self.navigation(), NAVIGATION_CACHE_BYTES)
+            .and_then(|encoded| serde_json::from_str(&encoded).ok()) {
             if self.persisted_navigation.as_ref() != Some(&nav) {
                 self.persisted_navigation = Some(nav.clone());
                 patch.insert(NAVIGATION.into(), nav);
             }
+        } else if self.persisted_navigation.as_ref() != Some(&Value::Null) {
+            self.persisted_navigation = Some(Value::Null);
+            patch.insert(NAVIGATION.into(), Value::Null);
+            self.message = "导航缓存超过容量上限；本次浏览不受影响，重启后将重新读取。".into();
+            self.publish_message();
         }
         patch
     }
@@ -324,10 +406,10 @@ impl State {
             let graph = if self.history_graph_overflow { &[][..] } else { &self.history_graph[start..end] };
             let Ok(encoded) = serde_json::to_string(&CompactHistoryChunk { commits: &self.history[start..end], compact_graph: CompactGraph(graph) }) else { break; };
             let bytes = self.history_checkpoint_sizes.iter().sum::<usize>()
-                - self.history_checkpoint_sizes.get(index).copied().unwrap_or(0) + encoded.len();
+                - self.history_checkpoint_sizes.get(index).copied().unwrap_or(0) + stored_bytes(&encoded);
             if bytes > HISTORY_CACHE_BYTES { break; }
             self.history_checkpoint_sizes.resize(index + 1, 0);
-            self.history_checkpoint_sizes[index] = encoded.len();
+            self.history_checkpoint_sizes[index] = stored_bytes(&encoded);
             patch.insert(history_key(index), Value::String(encoded));
             self.history_checkpoint_len = end;
             self.history_checkpoint_chunks = index + 1;
@@ -342,12 +424,32 @@ impl State {
 
     /// Preserve browsing choices without saving menu intent, pending writes or temporary Vim modes.
     fn navigation(&self) -> Navigation {
-        Navigation { worktree_parent:self.worktree_parent.clone(),last_worktree:self.last_worktree.clone(),version: VERSION, page: self.page, focus: self.focus.clone(), section: self.section.clone(),
+        Navigation { long_edges:self.graph_folds.long_edges,linear:self.linear_folds.enabled,linear_expanded:self.linear_folds.expanded.clone(),comparison_base:self.comparison_base.clone(),
+            dim_merges:self.dim_merges,worktree_parent:self.worktree_parent.clone(),last_worktree:self.last_worktree.clone(),version: VERSION, page: self.page, focus: self.focus.clone(), section: self.section.clone(),
             reference_section: self.reference_section.clone(), commit_expanded: self.commit_expanded,
             selected: self.selected.clone(), collapsed: self.collapsed.clone(), history_ref: self.history_ref.clone(),
             revision_expanded:self.revision_tree.as_ref().map(|tree|tree.expanded.clone()).unwrap_or_default() }
     }
+
+    /// An evicted immutable body is loaded by its saved identity after the layout is published.
+    pub(super) fn resume_investigation(&self)->Option<Value>{
+        if self.page==Page::Blame {
+            let view=self.blame.as_ref()?;
+            if view.data.is_none()&&view.guard.is_none(){return Some(json!({"kind":"blame_at","revision":view.revision,"path":view.path,"line":view.focus_line,"_resume":true}));}
+        }
+        if self.page==Page::Detail&&let Some(review)=&self.history_review{return review.resume();}
+        if self.page==Page::Detail&&self.diff.is_none()&&let Some(file)=&self.history_file {
+            return Some(json!({"kind":"commit_preview","commit":file.commit,"parent":file.parent,"path":file.path}));
+        }
+        if self.page==Page::Revision&&let Some(tree)=&self.revision_tree {
+            if tree.text.is_none()&&let Some(path)=&tree.preview_path{return Some(json!({"kind":"revision_blob","revision":tree.revision,"path":path}));}
+        }
+        None
+    }
 }
+
+/// Legacy checkpoints adopt the default without changing their content or schema identity.
+fn default_dim_merges() -> bool { true }
 
 /// Version fingerprints bind immutable content to the actual commit, parent, and file path.
 fn diff_identity(diff: &FileDiff) -> String {

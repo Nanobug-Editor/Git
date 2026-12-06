@@ -1,5 +1,23 @@
 version = 1
 
+[[bindings]]
+keys = "<leader>ga"
+command = "blame-investigate"
+title = "Investigate Git Blame"
+translations = { zh-CN = "调查当前行的 Git Blame" }
+
+[[bindings]]
+keys = "<leader>gb"
+command = "blame"
+title = "Toggle Git Blame"
+translations = { zh-CN = "切换 Git Blame" }
+
+[[bindings]]
+keys = "<leader>gl"
+command = "line-history"
+title = "Git line history"
+translations = { zh-CN = "Git 行／选区历史" }
+
 [[groups]]
 keys = "<leader>g"
 title = "Git"
@@ -9,3 +27,15 @@ keys = "<leader>gg"
 command = "open"
 title = "Open Git panel"
 translations = { zh-CN = "打开 Git 面板" }
+
+[[bindings]]
+keys = "<leader>gh"
+command = "file-history"
+title = "Git file history"
+translations = { zh-CN = "Git 文件历史" }
+
+[[bindings]]
+keys = "<leader>gj"
+command = "jump-history"
+title = "Locate Git commit"
+translations = { zh-CN = "定位 Git 提交" }
