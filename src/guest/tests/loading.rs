@@ -13,7 +13,7 @@ fn result(state: &mut State, token: u32, reply: Reply) -> Output {
 /// Decode exactly one helper request to check each user action's finite operation.
 fn operation(output: &Output) -> Value {
     assert_eq!(output.services.len(), 1);
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("helper operation") };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("helper operation") };
     serde_json::from_str::<Value>(stdin).unwrap()["operation"].clone()
 }
 
@@ -28,7 +28,7 @@ fn detail() -> CommitDetail {
 
 /// Return a small valid paired document for the automatically selected file.
 fn diff() -> FileDiff {
-    FileDiff { old_path:None, path: "src/nested/a.rs".into(), source: DiffSource::History { commit: "a".repeat(40), parent: 0 },
+    FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: "src/nested/a.rs".into(), source: DiffSource::History { commit: "a".repeat(40), parent: 0 },
         old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let value = 1;\n".into(), exists: true, mode: "100644".into() },
         version: "one".into(), rows: vec![], changes: vec![] }

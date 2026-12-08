@@ -63,7 +63,7 @@ fn response(state: &mut State, token: u32, reply: Reply) -> Output {
 }
 
 fn diff(path: &str) -> FileDiff {
-    FileDiff { old_path:None, path: path.into(), source: DiffSource::Unstaged,
+    FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: path.into(), source: DiffSource::Unstaged,
         old: TextVersion { binary: None, text: "before\n".into(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: String::new(), exists: false, mode: String::new() },
         version: "v1".into(), rows: vec![], changes: vec![] }
@@ -74,7 +74,7 @@ fn enter(state: &mut State) -> Output {
 }
 
 fn operation(output: &Output) -> Value {
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!() };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!() };
     serde_json::from_str::<Value>(stdin).unwrap()["operation"].clone()
 }
 

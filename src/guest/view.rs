@@ -252,6 +252,7 @@ impl State {
                 let retain = self.published_documents.get(id).is_some_and(|(previous, revision)| previous == &identity && *revision == 0);
                 let image=if retain {None}else{super::media::image(if new {&diff.new}else{&diff.old},&diff.path)};
                 TextDocument { id: identity, revision: 0, retain_content: retain && binding.is_none(),binding,
+                    snapshot:diff.comparison.map(|handle|nanobug_plugin_sdk::panel::ComparisonSnapshot{handle,side:if new{0}else{1}}),
                     text: if retain || binding.is_some() || image.is_some() { String::new() } else if new { diff.new.text.clone() } else { diff.old.text.clone() },image,
                     read_only: binding.is_none(), path: Some(if new {diff.path.clone()}else{diff.old_path.clone().unwrap_or_else(||diff.path.clone())}), ..Default::default() }
             } else { TextDocument { id: format!("empty-{id}"), read_only: true, ..Default::default() } };

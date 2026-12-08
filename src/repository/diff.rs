@@ -10,9 +10,9 @@ mod fingerprint;
 pub(super) use fingerprint::{fingerprint, fingerprints};
 
 /// Full-text comparisons remain bounded independently from their compact transport encoding.
-const MAX_TEXT_BYTES: usize = 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 64 * 1024 * 1024;
 /// Avoid pathological tiny-line inputs allocating unbounded alignment and selection metadata.
-const MAX_TEXT_LINES: usize = 50_000;
+const MAX_TEXT_LINES: usize = 2_000_000;
 
 /// Read the requested old/new pair and attach a freshness fingerprint for selections.
 pub(super) fn read(git: &Git, source: DiffSource, path: &str) -> Result<FileDiff, Failure> {
@@ -71,8 +71,8 @@ fn read_with_pair(git: &Git, source: DiffSource, path: &str, pair: Option<(Strin
             fingerprint(git, path)?,
         ),
     };
-    let (rows, changes) = if old.binary.is_some()||new.binary.is_some(){(vec![],vec![])}else{align(&old.text, &new.text)};
-    Ok(FileDiff {
+    let (rows, changes) = if git.host_comparison||old.binary.is_some()||new.binary.is_some(){(vec![],vec![])}else{align(&old.text, &new.text)};
+    Ok(FileDiff { change_runs:Vec::new(), comparison: None,
         old_path,
         path: path.into(),
         source,
@@ -215,7 +215,7 @@ pub(super) fn worktree(git: &Git, path: &str) -> Result<TextVersion, Failure> {
         return Err(failure("此路径不是普通文本文件，无法显示行差异"));
     }
     if metadata.len() > MAX_TEXT_BYTES as u64 {
-        return Err(failure("文件超过 1 MiB 的完整差异上限；未使用截断内容"));
+        return Err(failure("文件超过宿主完整差异预算（64 MiB）；未使用截断内容"));
     }
     let mode = index(git, path)
         .map(|value| value.mode)
@@ -269,14 +269,14 @@ pub(super) fn worktree(git: &Git, path: &str) -> Result<TextVersion, Failure> {
 /// Validate displayable text before feeding it into the native editing model.
 pub(super) fn version(bytes: Vec<u8>, mode: &str) -> Result<TextVersion, Failure> {
     if bytes.len() > MAX_TEXT_BYTES {
-        return Err(failure("文件超过 1 MiB 的完整差异上限；未使用截断内容"));
+        return Err(failure("文件超过宿主完整差异预算（64 MiB）；未使用截断内容"));
     }
     if bytes.contains(&0)||std::str::from_utf8(&bytes).is_err(){
         return Ok(TextVersion{binary:Some(bytes),text:String::new(),exists:true,mode:mode.into()});
     }
     let text = String::from_utf8(bytes).unwrap();
     if text.lines().count() > MAX_TEXT_LINES {
-        return Err(failure("文件超过 50000 行的完整差异上限；未使用截断内容"));
+        return Err(failure("文件超过宿主完整差异预算（200 万行）；未使用截断内容"));
     }
     Ok(TextVersion {
         binary:None,

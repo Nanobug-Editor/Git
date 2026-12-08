@@ -42,5 +42,12 @@ pub(super) fn panel(panel: &mut Panel, language: Language) {
                 }
             }
         }
+        if let Some(menu) = &mut panel.menu {
+            for item in &mut menu.items {
+                if let Some((key, original)) = chinese.iter().find(|(_, value)| **value == item.label) {
+                    item.label = if language == Language::English { english.get(key).unwrap_or(original) } else { original }.clone();
+                }
+            }
+        }
     });
 }

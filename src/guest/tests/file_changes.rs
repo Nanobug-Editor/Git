@@ -32,7 +32,7 @@ fn working_entry_reuses_only_a_live_observed_snapshot() {
         let mut entry = input(PluginEvent::Ui { action:"section".into(), argument:json!({"section":"commit"}) }, "draft");
         entry.file_changes_contract = Some(nanobug_plugin_sdk::files::CONTRACT.into());
         let output = state.handle(entry);
-        let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("Git read"); };
+        let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("Git read"); };
         let request: Value = serde_json::from_str(stdin).unwrap();
         assert_eq!(request["operation"]["kind"], expected);
         assert_eq!(state.focus, "work-files");
@@ -51,7 +51,7 @@ fn disk_invalidations_only_requery_and_keep_drafts_and_focus() {
     assert_eq!(output.file_subscriptions.as_ref().unwrap().len(), 1);
     let output = state.handle(input(PluginEvent::Ui { action:"select".into(), argument:json!({"pane":"local","id":"refs/heads/main"}) }, "unsaved commit message"));
     assert_eq!(output.services.len(), 1, "the next gesture coalesces the repository query");
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("repository query"); };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("repository query"); };
     let request: Value = serde_json::from_str(stdin).unwrap();
     assert!(!work::is_write(&request["operation"]));
     assert!(output.draft_edit.is_none());

@@ -295,6 +295,15 @@ impl State {
             restored.detail = None;
             restored.diff = None;
         }
+        // A capacity-limited checkpoint omits the live builder because its frontier belongs to
+        // rows beyond the saved prefix. Recover that prefix once in cold Open's restore budget;
+        // the first ordinary page response must not replay every cached commit to extend it.
+        if restored.history_builder.is_none() && !restored.history_graph_overflow {
+            let mut builder = graph::Builder::default();
+            if builder.append(&restored.history).is_ok() {
+                restored.history_builder = Some(builder);
+            }
+        }
         restored.index_history();
         restored.rebuild_graph_folds();restored.rebuild_linear();
         if restored.page == Page::Detail && restored.detail.is_none() { restored.page = Page::History; }
@@ -309,6 +318,8 @@ impl State {
                 restored.history_file=Some(HistoryFile {commit:restored.detail.as_ref().unwrap().commit.oid.clone(),parent,path});
             }
         }
+        // Host grants belong to the previous runtime generation. Keep the selected path, then recapture.
+        if restored.diff.as_ref().is_some_and(|diff|diff.comparison.is_some()){restored.diff=None;}
         let mut panel = restored.panel();
         if panel.validate().is_err() { return None; }
         if !panel.panes.iter().any(|pane| pane.id == restored.focus) {

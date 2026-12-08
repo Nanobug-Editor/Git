@@ -114,8 +114,12 @@ fn compact_selection_preserves_null_and_rejects_invalid_bitmaps() {
     for invalid in [
         json!("b:g"),
         json!("unknown:ff"),
-        json!(format!("b:{}", "f".repeat(25_001))),
-        json!([100_000]),
+        json!("o:4000000:1"),
+        json!("o:3999999:2"),
+        json!("r:1-5,3-6"),
+        json!("r:0-4000001"),
+        json!(format!("b:{}", "f".repeat(1_000_001))),
+        json!([4_000_000]),
         json!(false),
     ] {
         value["changes"] = invalid;
@@ -159,7 +163,7 @@ fn bundled_preview_transport_round_trips_compact_rows_and_preserves_detail_on_ov
         message: "full message".into(), author: "Author".into(), time: "now".into(), references: String::new(), parents: vec![] },
         parent: 0, files: vec![ChangedFile { old_path:None, path: "first.rs".into(), status: "A".into() }] };
     let text = "line\n".repeat(20_000);
-    let mut diff = FileDiff { old_path:None, path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
+    let mut diff = FileDiff { change_runs:Vec::new(), comparison:None, old_path:None, path: "first.rs".into(), source: DiffSource::History { commit: detail.commit.oid.clone(), parent: 0 },
         old: TextVersion { binary: None, text: text.clone(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text, exists: true, mode: "100644".into() }, version: "v".into(),
         rows: (0..20_000).map(|line| DiffRow { new: Some(line), old: Some(line), kind: nanobug_git_plugin::protocol::ChangeKind::Equal, change: None }).collect(), changes: vec![] };
@@ -185,4 +189,36 @@ fn bundled_preview_transport_round_trips_compact_rows_and_preserves_detail_on_ov
             _ => panic!("preview reply"),
         }
     }
+}
+
+/// Complete large additions stay compact across WASM and preserve selectable IDs beyond the old cap.
+#[test]
+fn host_change_runs_keep_late_line_selection_roundtrippable() {
+    use nanobug_git_plugin::protocol::{FileDiff,ChangeRun,ChangeKind,DiffSource,TextVersion,Selection};
+    let text=TextVersion{text:String::new(),binary:None,mode:"100644".into(),exists:true};
+    let diff=FileDiff {comparison:Some(7),change_runs:vec![ChangeRun {first:0,old_start:0,old_end:0,new_start:0,new_end:250_000,kind:ChangeKind::Addition}],
+        old_path:None,path:"large.rs".into(),source:DiffSource::Unstaged,new:text.clone(),old:text,version:"immutable-pair".into(),rows:vec![],changes:vec![]};
+    assert!(serde_json::to_vec(&diff).unwrap().len()<1024);
+    let last=diff.selectable_changes().last().unwrap();
+    assert_eq!((last.id,last.new_start,last.new_end),(249999,249999,250000));
+    let selection=Selection {path:diff.path,source:diff.source,version:diff.version,changes:Some((249_800..250_000).collect())};
+    let encoded=serde_json::to_vec(&selection).unwrap();
+    let decoded:Selection=serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded.changes,selection.changes);
+}
+
+/// A small late-file selection must not reserve every earlier, unselected change in control IPC.
+#[test]
+fn sparse_late_selection_fits_the_existing_tool_budget() {
+    use nanobug_git_plugin::protocol::{Selection, DiffSource};
+    let selection=Selection {path:"large.rs".into(),source:DiffSource::Unstaged,
+        version:"exact-pair".into(),changes:Some((1_200_000..1_200_129).collect())};
+    let bytes=serde_json::to_vec(&selection).unwrap();
+    assert!(bytes.len()<1024,"late selection expanded to {} bytes",bytes.len());
+    let decoded:Selection=serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(decoded.changes,selection.changes);
+    let dense=Selection {changes:Some((0..2_000_000).collect()),..selection};
+    let encoded=serde_json::to_vec(&dense).unwrap();
+    assert!(encoded.len()<1024);
+    assert_eq!(serde_json::from_slice::<Selection>(&encoded).unwrap().changes,dense.changes);
 }

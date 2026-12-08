@@ -41,7 +41,7 @@ fn large_blame_checkpoint_is_bounded_and_resumes_the_same_source() {
     state.persist_data=true;saved.extend(state.checkpoint_patch());
     assert!(serde_json::to_vec(&saved).unwrap().len()<16*1024*1024);
     let(mut state,_)=restored(saved);assert!(state.page==Page::Blame);assert!(state.blame.as_ref().unwrap().data.is_none());
-    let output=command(&mut state);let Service::RunToolInput{stdin,..}=&output.services[0].operation else{panic!("resume read")};
+    let output=command(&mut state);let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) =&output.services[0].operation else{panic!("resume read")};
     let request:Request=serde_json::from_str(stdin).unwrap();
     assert!(matches!(request.operation,Operation::BlameAt{revision,path,line:7} if revision==oid&&path=="file.rs"));
     assert!(state.pending.values().any(|pending|pending.operation["_resume"]==true));
@@ -242,7 +242,7 @@ fn unchanged_background_check_keeps_baselines_without_rewriting_large_cache() {
     let (_, saved) = seeded();
     let (mut state, _) = restored(saved);
     let open = command(&mut state);
-    let Service::RunToolInput { stdin, .. } = &open.services[0].operation else { panic!("check") };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &open.services[0].operation else { panic!("check") };
     let operation: Value = serde_json::from_str(stdin).unwrap();
     assert_eq!(operation["operation"]["kind"], "check");
     assert!(stdin.len() < 512, "checks carry only fingerprint and reference identity");
@@ -281,7 +281,7 @@ fn previewed() -> (State, BTreeMap<String, Value>) {
     state.selected.insert("files".into(), "src/a.rs".into());
     state.detail = Some(CommitDetail { commit: commit.clone(), parent: 0,
         files: vec![ChangedFile { old_path:None, path: "src/a.rs".into(), status: "A".into() }] });
-    state.diff = Some(FileDiff { old_path:None, path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
+    state.diff = Some(FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: "src/a.rs".into(), source: DiffSource::History { commit: commit.oid, parent: 0 },
         old: TextVersion { binary: None, text: String::new(), exists: false, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let value = 42;\n".into(), exists: true, mode: "100644".into() },
         version: "immutable".into(), rows: vec![], changes: vec![] });

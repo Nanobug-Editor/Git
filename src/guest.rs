@@ -503,11 +503,14 @@ impl State {
                 "expected":expected,"operation":operation}})}else{operation};
             // Navigation flags are retained on Pending, not part of the strict helper protocol.
             if let Some(fields)=operation.as_object_mut(){fields.remove("_resume");fields.remove("_window");}
+            let capture=matches!(operation["kind"].as_str(),Some("diff"|"work_preview"|"commit_preview"|"history_preview"|"refresh"))
+                || operation["kind"]=="compare_local" && operation["path"].is_string();
             let stdin=json!({"git_path":path,"expected":if save_first {None}else{expected},"operation":operation}).to_string();
             Some(ServiceRequest {token,operation:if save_first {
                 Service::RunRepositoryTool {root:self.snapshot.as_ref().map_or(String::new(),|snapshot|snapshot.root.clone()),
                     tool:"git-helper".into(),args:vec![],stdin,operation_id_field:"/operation/plan/id".into()}
-            }else{Service::RunToolInput {tool:"git-helper".into(),args:vec![],stdin}}})
+            }else if capture{Service::CaptureComparison{tool:"git-helper".into(),args:vec!["--host-comparison".into()],stdin,pair_pointer:"/result/Ok/diff".into()}}
+            else{Service::RunToolInput {tool:"git-helper".into(),args:vec![],stdin}}})
         }).collect();
         let ui_state = self.checkpoint_patch();
         if state_only && self.message.is_empty() && services.is_empty() {

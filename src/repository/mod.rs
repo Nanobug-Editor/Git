@@ -36,7 +36,12 @@ use process::Git;
 use std::path::Path;
 
 /// Execute one complete request rooted at the host-authorized project directory.
-pub fn execute(root: &Path, mut request: Request) -> Response {
+pub fn execute(root: &Path, request: Request) -> Response { execute_mode(root,request,false) }
+
+/// Complete source capture for the editor's public comparison service; no preview diff runs in the helper.
+pub fn execute_comparison(root: &Path, request: Request) -> Response { execute_mode(root,request,true) }
+
+fn execute_mode(root: &Path, mut request: Request, host_comparison: bool) -> Response {
     let plan_id=if let Operation::ExecutePlan{plan}=&request.operation {
         let plan=plan.clone();
         request.operation=plan.operation;
@@ -46,6 +51,7 @@ pub fn execute(root: &Path, mut request: Request) -> Response {
     let mut record=None;
     let result = (|| {
         let mut git = Git::new(root, &request.git_path)?;
+        git.host_comparison=host_comparison;
         if !matches!(request.operation, Operation::Probe) {
             git.enter_repository()?;
         }

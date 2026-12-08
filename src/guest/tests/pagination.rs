@@ -76,7 +76,7 @@ fn operation(output: &Output) -> Value {
         1,
         "approaching the page end should request one next page"
     );
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else {
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else {
         panic!("Git helper request")
     };
     serde_json::from_str::<Value>(stdin).unwrap()["operation"].clone()
@@ -290,6 +290,28 @@ fn legacy_inline_history_migrates_only_after_new_repository_data() {
     assert_eq!(restored.history_graph.len(), 200);
 }
 
+/// Capacity-limited checkpoints retain a prefix, so their next page must start from its frontier.
+#[test]
+fn partial_checkpoint_recovers_the_saved_topology_frontier_before_paging() {
+    let mut original = state();
+    original.snapshot = Some(snapshot());
+    original.receive_history(&json!({"skip":100}), commits(100, 2000), true);
+    let mut saved = persist(&mut original);
+    saved.remove("git.history.2");
+    let data = saved.get_mut("git.data").unwrap();
+    data["history_count"] = json!(2048);
+    data["history_chunks"] = json!(2);
+    data["history_builder"] = Value::Null;
+    let mut restored = State { persistent_ui: true, ..State::default() };
+    assert!(restored.restore_checkpoint(saved).is_some());
+    assert_eq!(restored.history.len(), 2048);
+    assert_eq!(restored.history_builder.as_ref().unwrap().targets(), [format!("{:040x}", 2048)]);
+    assert!(restored.checkpoint_patch().is_empty(), "restoring a frontier does not rewrite cache data");
+    restored.receive_history(&json!({"skip":2048}), commits(2048, 152), false);
+    original.receive_history(&json!({"skip":2100}), commits(2100, 100), false);
+    assert_eq!(serde_json::to_value(&restored.history_graph).unwrap(), serde_json::to_value(&original.history_graph).unwrap());
+}
+
 #[test]
 fn replacing_history_removes_old_cache_chunks_without_blocking_browsing() {
     let mut state = state();
@@ -315,7 +337,7 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
     state.page = Page::Detail;
     state.detail = Some(CommitDetail { commit: state.history[0].clone(), parent: 0,
         files: vec![ChangedFile { old_path:None, path: "large.rs".into(), status: "M".into() }] });
-    state.diff = Some(FileDiff { old_path:None, path: "large.rs".into(),
+    state.diff = Some(FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: "large.rs".into(),
         source: DiffSource::History { commit: state.history[0].oid.clone(), parent: 0 },
         new: TextVersion { binary: None, text: "new contents\n".repeat(50_000), exists: true, mode: "100644".into() },
         old: TextVersion { binary: None, text: "old contents\n".repeat(50_000), exists: true, mode: "100644".into() },

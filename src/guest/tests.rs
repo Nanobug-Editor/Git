@@ -141,7 +141,7 @@ fn feedback_uses_revisioned_notices_without_content_status_rows() {
 #[test]
 fn diff_content_references_are_small_and_reset_when_panes_disappear() {
     let mut state = State { opened: true, page: Page::Work, ..State::default() };
-    state.diff = Some(FileDiff { old_path:None, path: "large.rs".into(), source: DiffSource::Unstaged,
+    state.diff = Some(FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: "large.rs".into(), source: DiffSource::Unstaged,
         old: TextVersion { binary: None, text: "let before = 1;\n".repeat(20_000), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: "let after = 2;\n".repeat(20_000), exists: true, mode: "100644".into() },
         version: "v1".into(), rows: vec![], changes: vec![] });
@@ -222,7 +222,7 @@ fn prompt_and_merge_lock_declarations_always_match_visible_editors() {
 #[test]
 fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
     let mut state = State::default();
-    let diff = FileDiff { old_path:None, path:"sub/file.txt".into(), source:DiffSource::Unstaged,
+    let diff = FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path:"sub/file.txt".into(), source:DiffSource::Unstaged,
         new:TextVersion { binary: None, text:"fresh\n".into(), exists:true, mode:"100644".into() },
         old:TextVersion { binary: None, text:"base\n".into(), exists:true, mode:"100644".into() }, version:"v2".into(), rows:vec![], changes:vec![] };
     deliver(&mut state, &json!({"kind":"refresh"}), Reply::Refreshed { snapshot:snapshot(), diff:Some(diff), diff_error:None }, None);
@@ -245,7 +245,7 @@ fn refresh_replaces_diff_and_actual_file_uses_repository_root() {
 #[test]
 fn changing_merge_parent_refreshes_current_file_and_labels_the_basis() {
     let mut state = State { opened:true, page:Page::Detail, ..State::default() };
-    state.diff = Some(FileDiff { old_path:None, path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
+    state.diff = Some(FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path:"file.txt".into(), source:DiffSource::History { commit:"merge".into(), parent:0 },
         new:TextVersion { binary: None, text:"new".into(), exists:true, mode:"100644".into() },
         old:TextVersion { binary: None, text:"old".into(), exists:true, mode:"100644".into() }, version:"v".into(), rows:vec![], changes:vec![] });
     let detail = CommitDetail { commit:Commit { oid:"merge".into(), subject:"Merged".into(), message:"Merged".into(), author:"User".into(), time:"now".into(), references:"".into(), parents:vec!["first-parent".into(),"second-parent".into()] }, parent:1, files:vec![ChangedFile { old_path:None, path:"file.txt".into(), status:"M".into() }] };

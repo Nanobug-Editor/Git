@@ -27,7 +27,7 @@ fn action(state: &mut State, action: &str, pane: &str, id: &str) -> Output {
 /// Decode the single helper request without spawning Git for a guest-state regression.
 fn operation(output: &Output) -> Value {
     assert_eq!(output.services.len(), 1);
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("helper request") };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("helper request") };
     serde_json::from_str::<Value>(stdin).unwrap()["operation"].clone()
 }
 

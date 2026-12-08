@@ -19,7 +19,7 @@ fn state() -> State {
 
 /// Build small immutable historical content with an explicit real parent identity.
 fn diff(path: &str, parent: usize) -> FileDiff {
-    FileDiff { old_path:None, path: path.into(), source: DiffSource::History { commit: "a".repeat(40), parent },
+    FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path: path.into(), source: DiffSource::History { commit: "a".repeat(40), parent },
         old: TextVersion { binary: None, text: "old\n".into(), exists: true, mode: "100644".into() },
         new: TextVersion { binary: None, text: format!("new {path}\n"), exists: true, mode: "100644".into() },
         version: format!("{path}:{parent}"), rows: vec![], changes: vec![] }

@@ -791,6 +791,12 @@ pub struct TextVersion {
 /// Complete bounded input for paired native editor windows.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FileDiff {
+    /// Complete canonical change runs from the host; large added/deleted blocks stay compact in WASM.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub change_runs: Vec<ChangeRun>,
+    /// Host-owned complete snapshot pair; source bodies and alignment stay outside WASM.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub comparison: Option<u64>,
     /// Syntax and labels for the immutable old side may use another path after a rename.
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub old_path: Option<String>,
@@ -810,6 +816,30 @@ pub struct FileDiff {
     /// Stable changes within this version; replacements are indivisible units.
     #[serde(with = "compact::changes")]
     pub changes: Vec<Change>,
+}
+
+/// A replacement is one selectable unit; an insertion/deletion enumerates individual line IDs lazily.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ChangeRun {
+    pub first: usize,
+    pub old_start: usize,
+    pub old_end: usize,
+    pub new_start: usize,
+    pub new_end: usize,
+    pub kind: ChangeKind,
+}
+
+impl FileDiff {
+    /// Iterate stable canonical changes without allocating one record for each added/deleted line.
+    pub fn selectable_changes(&self) -> impl Iterator<Item=Change> + '_ {
+        self.changes.iter().cloned().chain(self.change_runs.iter().flat_map(|run| {
+            let count=if run.kind==ChangeKind::Modification {1}else{(run.old_end-run.old_start).max(run.new_end-run.new_start)};
+            (0..count).map(move |offset| if run.kind==ChangeKind::Modification {
+                Change{id:run.first,old_start:run.old_start,old_end:run.old_end,new_start:run.new_start,new_end:run.new_end,kind:run.kind}
+            }else{Change{id:run.first+offset,old_start:run.old_start+offset.min(run.old_end-run.old_start),old_end:run.old_start+(offset+1).min(run.old_end-run.old_start),
+                new_start:run.new_start+offset.min(run.new_end-run.new_start),new_end:run.new_start+(offset+1).min(run.new_end-run.new_start),kind:run.kind}})
+        }))
+    }
 }
 
 /// The immutable sources and editable output of an IDEA-style horizontal resolver.

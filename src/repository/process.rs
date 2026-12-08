@@ -13,6 +13,8 @@ enum LineFilter {Prefix(String),Index(String),Ids(HashSet<String>),CommitHeaders
 
 /// The immutable executable and project scope captured for one helper request.
 pub(super) struct Git {
+    /// A host capture request computes alignment after adopting the complete native sources.
+    pub(super) host_comparison: bool,
     executable: PathBuf,
     root: PathBuf,
     /// Per-request accounting includes scoped workers without mixing independent tests.
@@ -33,6 +35,7 @@ impl Git {
             return Err(failure("Git 程序路径必须指向文件"));
         }
         Ok(Self {
+            host_comparison: false,
             executable,
             root: root.to_path_buf(),
             #[cfg(test)]
@@ -205,7 +208,9 @@ impl Git {
             drop(stdin);
             result
         });
-        let output = std::thread::spawn(move || if let Some(filter)=filter {capture_matching(stdout,&filter)}else{capture(stdout, 2 * 1024 * 1024)});
+        // Blob reads need the complete bounded source; history/ref queries keep their existing budget.
+        let output_limit=if args.first().is_some_and(|arg|*arg=="cat-file"){64*1024*1024+4096}else{2*1024*1024};
+        let output = std::thread::spawn(move || if let Some(filter)=filter {capture_matching(stdout,&filter)}else{capture(stdout, output_limit)});
         let errors = std::thread::spawn(move || capture(stderr, 16 * 1024));
         let status = child
             .wait()

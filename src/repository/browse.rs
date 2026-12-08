@@ -157,7 +157,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let root = folder.path();
         let git = repository(root);
-        std::fs::write(root.join("file.txt"), vec![b'x';1024*1024+1]).unwrap();
+        std::fs::write(root.join("file.txt"), vec![b'x';64*1024*1024+1]).unwrap();
         setup(root, &["add", "."]);
         setup(root, &["commit", "-m", "binary"]);
         std::fs::write(root.join("file.txt"), "now text\n").unwrap();

@@ -24,7 +24,7 @@ fn menu_eligibility_uses_strict_wire_and_keeps_invocation_target() {
     let commit=Commit {oid:"a".repeat(40),subject:"commit".into(),message:String::new(),author:String::new(),time:String::new(),references:String::new(),parents:vec![]};
     state.receive_history(&json!({"skip":0}),vec![commit.clone()],false);
     let output=state.handle(input(PluginEvent::Ui{action:"menu".into(),argument:json!({"pane":"history","id":commit.oid})},""));
-    let Service::RunToolInput {stdin,..}=&output.services[0].operation else {panic!("eligibility request")};
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) =&output.services[0].operation else {panic!("eligibility request")};
     let request:Request=serde_json::from_str(stdin).expect("host metadata must not reach strict helper protocol");
     assert!(matches!(request.operation,Operation::MenuEligibility{..}));
     let before=state.context_menu.clone().unwrap();
@@ -40,7 +40,7 @@ fn menu_eligibility_uses_strict_wire_and_keeps_invocation_target() {
 fn branch_menu_guards_root_and_upstream_before_enabling_delete() {
     let mut state=state();
     let output=state.handle(input(PluginEvent::Ui{action:"menu".into(),argument:json!({"pane":"local","id":"refs/heads/main"})},""));
-    let Service::RunToolInput{stdin,..}=&output.services[0].operation else{panic!()};
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) =&output.services[0].operation else{panic!()};
     let request:Request=serde_json::from_str(stdin).unwrap();
     let Operation::MenuEligibility{references,..}=request.operation else{panic!()};
     assert!(references.contains(&"refs/heads/main".into())&&references.contains(&"refs/remotes/origin/main".into()));

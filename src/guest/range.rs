@@ -115,7 +115,9 @@ impl State {
         if let Some(selected)=page.selected {self.selected.insert("history".into(),selected);}
         self.range=page.previous.map(|page|*page);
         self.persist_data=true;
-        self.detail=page.origin_detail;self.diff=page.origin_diff;
+        self.detail=page.origin_detail;
+        // Nested navigation may evict the host grant. Preserve the file intent and reacquire it.
+        self.diff=page.origin_diff.filter(|diff|diff.comparison.is_none());
         self.resume_pending=self.detail.is_some()&&self.diff.is_none();
         self.page=if page.origin_page==super::Page::Detail&&self.detail.is_some(){super::Page::Detail}else{super::Page::History};
         self.history_file=page.origin_file;

@@ -4,8 +4,9 @@ use super::{Digest, Failure, Git, Sha256, checked_path, failure};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Bound Windows command-line size and each metadata response independently of repository size.
-const BATCH_PATHS: usize = 64;
-const BATCH_BYTES: usize = 8 * 1024;
+const BATCH_PATHS: usize = 256;
+// Leave room below Windows' 32K UTF-16 command limit for Git, its arguments and path quoting.
+const BATCH_BYTES: usize = 24 * 1024;
 
 /// Read one `path` afresh for a guarded write or individual comparison in `git`.
 pub(in crate::repository) fn fingerprint(git: &Git, path: &str) -> Result<String, Failure> {
@@ -258,6 +259,22 @@ mod tests {
         for path in ["staged.txt", "other.txt"] {
             assert_eq!(versions[path], fingerprint(&git, path).unwrap());
         }
+    }
+
+    /// A larger bounded batch reduces process startup without changing versions across its boundary.
+    #[test]
+    fn metadata_batches_cross_the_boundary_without_per_file_processes() {
+        let (temp, git) = repository();
+        fs::write(temp.path().join("base.txt"), "base\n").unwrap();
+        setup(temp.path(), &["add", "."]);
+        setup(temp.path(), &["commit", "-m", "base"]);
+        let paths: Vec<_> = (0..257).map(|index| format!("file-{index:04}.txt")).collect();
+        for path in &paths { fs::write(temp.path().join(path), "new\n").unwrap(); }
+        let before = git.command_count();
+        let versions = fingerprints(&git, paths.iter().map(String::as_str)).unwrap();
+        assert_eq!(git.command_count() - before, 5, "HEAD plus two metadata pairs");
+        assert_eq!(versions.len(), paths.len());
+        for index in [0, 255, 256] { assert_eq!(versions[&paths[index]], fingerprint(&git, &paths[index]).unwrap()); }
     }
 
     /// A file replacing a tracked directory still fingerprints all scalar pathspec records.

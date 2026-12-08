@@ -46,7 +46,7 @@ mod tests {
     fn visual_ranges_merge_with_whole_and_partial_selections() {
         let mut state = State::default();
         let version = "v".to_string();
-        state.diff = Some(FileDiff { old_path:None, path:"file".into(), source:DiffSource::Unstaged,
+        state.diff = Some(FileDiff { change_runs:Vec::new(), comparison: None, old_path:None, path:"file".into(), source:DiffSource::Unstaged,
             new:TextVersion { binary: None, text:"0\n1\n2\n3\n4\n5\n".into(), exists:true, mode:"100644".into() },
             old:TextVersion { binary: None, text:String::new(), exists:false, mode:"100644".into() },
             version:version.clone(), rows:vec![], changes:(0..6).map(|id| Change { id, old_start:0, old_end:0,
@@ -254,7 +254,7 @@ impl State {
                 let whole = previous.is_some_and(|selection| selection.changes.is_none());
                 let (mut cursor, mut chosen) = (0, false);
                 // IDs and source ranges are ordered: merge the visual range in one scan, without a tree per line.
-                let selected: Vec<_> = diff.changes.iter().filter_map(|change| {
+                let selected: Vec<_> = diff.selectable_changes().filter_map(|change| {
                     while cursor < previous_ids.len() && previous_ids[cursor] < change.id { cursor += 1; }
                     let was_selected = whole || previous_ids.get(cursor) == Some(&change.id);
                     let (from, to) = if old { (change.old_start, change.old_end) } else { (change.new_start, change.new_end) };

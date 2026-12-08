@@ -12,7 +12,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         nanobug_git_plugin::repository::replay_editor(&args).map_err(std::io::Error::other)?;
         std::process::exit(1);
     }
-    if !args.is_empty(){nanobug_git_plugin::repository::rewrite_editor(&args).map_err(std::io::Error::other)?;return Ok(());}
+    let capture=args.as_slice()==["--host-comparison"];
+    if !args.is_empty()&&!capture{nanobug_git_plugin::repository::rewrite_editor(&args).map_err(std::io::Error::other)?;return Ok(());}
     let mut bytes = Vec::new();
     std::io::stdin()
         .take(MAX_CONTROL_BYTES as u64 + 1)
@@ -21,6 +22,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Git request exceeds transport limit".into());
     }
     let request = serde_json::from_slice(&bytes)?;
+    if capture {
+        let response=nanobug_git_plugin::repository::execute_comparison(&std::env::current_dir()?,request);
+        serde_json::to_writer(std::io::stdout().lock(),&response)?;return Ok(());
+    }
     let response = nanobug_git_plugin::repository::execute(&std::env::current_dir()?, request);
     let bytes = response.encode_bounded()?;
     if bytes.len() > MAX_DIFF_REPLY_BYTES {

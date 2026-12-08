@@ -198,7 +198,7 @@ fn tab_focused_remote_and_tag_enter_request_the_native_selected_history() {
 /// Assert the public service request, rather than only the guest's internal selected reference.
 fn assert_reference_history_request(output: &Output, reference: &str) {
     assert_eq!(output.services.len(), 1, "Enter must issue a history read for {reference}");
-    let Service::RunToolInput { stdin, .. } = &output.services[0].operation else { panic!("helper operation") };
+    let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("helper operation") };
     let request: Value = serde_json::from_str(stdin).unwrap();
     assert_eq!(request["operation"]["kind"], "history_delta");
     assert_eq!(request["operation"]["reference"], reference);

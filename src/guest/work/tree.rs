@@ -2,13 +2,14 @@
 
 use super::*;
 use panel::{CheckState, FileRow, ListRowState, ListSnapshot, Row};
+use std::collections::HashMap;
 
 /// Complete rows are derived only on repository updates; selection uses compact visual overrides.
 #[derive(Default)]
 pub(in crate::guest) struct Tree {
     pub ready: bool,
     pub all: Vec<Row>,
-    pub indices: BTreeMap<String, usize>,
+    pub indices: HashMap<String, usize>,
     pub revision: u64,
     pub published: Option<u64>,
     directories: BTreeSet<String>,
@@ -19,7 +20,7 @@ pub(in crate::guest) struct Tree {
     selected_counts: Vec<usize>,
     whole_counts: Vec<usize>,
     /// Source offsets avoid scanning the repository list for a single s key.
-    pub file_indices: BTreeMap<String, usize>,
+    pub file_indices: HashMap<String, usize>,
     /// Only differences since the last view publication, including explicit removals.
     delta: BTreeMap<usize, nanobug_plugin_sdk::ui::Property<ListRowState>>,
 }
@@ -65,16 +66,13 @@ impl Tree {
         self.marks.clear();
         let mut selected_counts = vec![0; self.all.len()];
         let mut whole_counts = vec![0; self.all.len()];
-        // Both maps have the same path ordering. Merge once instead of repeatedly comparing
-        // long common path prefixes through several trees for every selected file.
-        let mut positions = self.indices.iter().peekable();
+        // Row order lives in `all`; lookup indices need no second path sort or prefix comparisons.
         for (id, selected) in selections {
-            while positions.peek().is_some_and(|(candidate, _)| *candidate < id) { positions.next(); }
-            let Some((_, index)) = positions.peek().filter(|(candidate, _)| *candidate == id) else { continue; };
-            let Some(file) = &self.all[**index].file else { continue; };
-            selected_counts[**index] = 1;
-            whole_counts[**index] = usize::from(selected.changes.is_none());
-            self.marks.insert(**index, ListRowState { checkbox: Some(if selected.changes.is_none() {
+            let Some(&index) = self.indices.get(id) else { continue; };
+            let Some(file) = &self.all[index].file else { continue; };
+            selected_counts[index] = 1;
+            whole_counts[index] = usize::from(selected.changes.is_none());
+            self.marks.insert(index, ListRowState { checkbox: Some(if selected.changes.is_none() {
                 CheckState::Checked } else { CheckState::Mixed }),
                 decoration: selected.changes.as_ref().map(|changes| format!("{} [{}处]", file.decoration, changes.len())),
                 ..Default::default() });
