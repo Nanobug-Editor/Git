@@ -2,7 +2,9 @@
 
 use super::*;
 mod tree;
+mod selection;
 pub(super) use tree::Tree;
+pub(super) use selection::SelectionJobs;
 
 /// A mutable comparison belongs to one snapshot side and version, independently of commit marks.
 #[derive(Clone, PartialEq, Eq)]
@@ -76,10 +78,13 @@ impl State {
         }
         self.cached_mutable = false;
         self.snapshot_fingerprint = snapshot_fingerprint(&snapshot);
-        self.selections.retain(|_, selection| snapshot.files.iter().any(|file|
-            file.path == selection.path && file.source == selection.source && file.version == selection.version));
+        // Reconcile selected versions once; checking every selection against every file is quadratic.
+        let versions: std::collections::HashMap<_, _> = snapshot.files.iter()
+            .map(|file| (file_id(&file.source, &file.path), &file.version)).collect();
+        self.selections.retain(|id, selection| versions.get(id).is_some_and(|version| **version == selection.version));
         self.references.rebuild(&snapshot.references, &self.collapsed);
         self.work_tree.rebuild(&snapshot.files, &self.selections);
+        self.selection_jobs.rebase(&self.work_tree);
         self.snapshot = Some(snapshot);
         if self.page == Page::Work { self.choose_work_file(false); }
     }
@@ -113,17 +118,22 @@ impl State {
     pub(super) fn choose_work_file(&mut self, first: bool) {
         let files = self.snapshot.as_ref().map_or(&[][..], |snapshot| snapshot.files.as_slice());
         let selected = self.selected.get("work-files");
-        let candidate = (!first).then(|| files.iter().find(|file| selected == Some(&file_id(&file.source, &file.path))))
-            .flatten().or_else(|| files.iter().min_by_key(|file| (file.source == DiffSource::Staged, &file.path)))
+        // A directory owns its cursor and folding state while an older file read completes.
+        let retain_directory = !first && selected.and_then(|id| self.work_tree.indices.get(id))
+            .is_some_and(|index| self.work_tree.all[*index].expanded.is_some());
+        let candidate = (!first).then(|| selected.and_then(|row| self.pending_file(row)))
+            .flatten().or_else(|| retain_directory.then(|| self.work_file.as_ref().and_then(|preview|
+                self.pending_file(&file_id(&preview.source, &preview.path)))).flatten())
+            .or_else(|| self.work_tree.first_file.and_then(|index| files.get(index)))
             .map(Preview::from_file);
-        if let Some(file) = &candidate {
+        if let Some(file) = &candidate && !retain_directory {
             let group = if file.source == DiffSource::Staged { "staged" } else { "unstaged" };
             self.selected.insert("work-files".into(), file_id(&file.source, &file.path));
             self.collapsed.remove(group);
             for (slash, _) in file.path.match_indices('/') {
                 self.collapsed.remove(&format!("file-dir:{group}:{}", &file.path[..slash]));
             }
-        } else { self.selected.remove("work-files"); }
+        } else if !retain_directory { self.selected.remove("work-files"); }
         if !candidate.as_ref().is_some_and(|file| self.diff.as_ref().is_some_and(|diff| file.matches(diff))) {
             self.retire_history();
         }
@@ -220,17 +230,9 @@ impl State {
                 }
             }
             "check-file" => {
-                if let Some(file) = self.pending_file(row).cloned() {
-                    let id = file_id(&file.source, &file.path);
-                    changed.push(id.clone());
-                    if self.selections.remove(&id).is_none() {
-                        self.selections.insert(id, Selection { path: file.path, source: file.source, version: file.version, changes: None });
-                    }
-                } else {
-                    changed = self.toggle_directory_selection(row);
-                }
+                self.check_selection(false, row);
             }
-            "check-directory" => changed = self.toggle_directory_selection(row),
+            "check-directory" => self.check_selection(true, row),
             "stage-file" | "toggle-stage-file" => {
                 let file = self.pending_file(row).or_else(|| (pane != "work-files").then_some(())
                     .and_then(|_| self.diff.as_ref()).and_then(|diff|
@@ -239,6 +241,7 @@ impl State {
                 return Some(json!({"kind":if file.source == DiffSource::Staged {"unstage"} else {"stage"},"path":file.path,"version":file.version}));
             }
             "add-lines" | "remove-lines" => {
+                if self.selection_jobs.pending() { self.message = "文件勾选尚未完成，请稍后重试。".into(); return None; }
                 let Some(diff) = self.diff.as_ref().filter(|diff| matches!(diff.source, DiffSource::Staged|DiffSource::Unstaged)) else { return None; };
                 let range = argument.get("lines").and_then(Value::as_array);
                 let Some(range) = range.filter(|range| range.len() == 2) else {
@@ -267,6 +270,7 @@ impl State {
                 else { self.selections.insert(id, Selection { path: diff.path.clone(), source: diff.source.clone(), version: diff.version.clone(), changes: Some(selected) }); }
             }
             "commit" | "commit-push" => {
+                if self.selection_jobs.pending() { self.message = "文件勾选尚未完成，请稍后重试。".into(); return None; }
                 if self.selections.is_empty() || self.draft.trim().is_empty() { self.message = "请填写提交说明并明确勾选文件或改动行。".into(); return None; }
                 if let Some(merge)=self.snapshot.as_ref().and_then(|snapshot|snapshot.merge.as_ref()) {
                     if action=="commit-push" {self.message="请先完成当前 Git 操作，再推送。".into();return None;}
@@ -285,7 +289,7 @@ impl State {
             }
             _ => {}
         }
-        if matches!(action, "check-file" | "check-directory" | "add-lines" | "remove-lines") {
+        if matches!(action, "add-lines" | "remove-lines") {
             self.work_tree.update_changed(&self.selections, &changed);
         }
         if pane == "work-files" && matches!(action, "check-file" | "check-directory") {
@@ -313,7 +317,7 @@ impl State {
             menu.items.push(MenuItem { label: "加入所选改动行".into(), action: "add-lines".into(), argument: context.clone(), disabled });
             menu.items.push(MenuItem { label: "移除所选改动行".into(), action: "remove-lines".into(), argument: context, disabled });
         }
-        let disabled = self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty();
+        let disabled = self.recovery_required || self.selection_jobs.pending() || self.selections.is_empty() || self.draft.trim().is_empty();
         menu.items.push(MenuItem { label: "提交".into(), action: "commit".into(), argument: Value::Null, disabled });
         menu.items.push(MenuItem { label: "提交并推送".into(), action: "commit-push".into(), argument: Value::Null, disabled:disabled || self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) });
     }

@@ -196,6 +196,32 @@ fn navigation_patches_never_rewrite_repository_or_document_data() {
     assert!(opened.surface.unwrap().panel.unwrap().list_snapshots["history"].retain_rows);
 }
 
+/// Finishing an interrupted branch load must also validate the restored mutable sidebar cache.
+#[test]
+fn restored_branch_transition_refreshes_tags_after_loading_history() {
+    let (mut before, mut saved) = seeded();
+    saved.extend(before.handle(enabled(PluginEvent::Ui { action:"enter-reference".into(),
+        argument:json!({"pane":"local","id":"refs/heads/topic"}) })).ui_state);
+    let (mut state, _) = restored(saved);
+    let opened = command(&mut state);
+    assert_eq!(state.pending[&opened.services[0].token].operation["kind"], "history_delta");
+    let reply = Reply::HistoryDelta { entries:vec![], commits:vec![], more:false };
+    let completed = state.handle(enabled(PluginEvent::ServiceResult { result:nanobug_plugin_sdk::ServiceResult {
+        token:opened.services[0].token, value:Ok(json!({"code":0,"truncated":false,"stderr":"",
+            "stdout":serde_json::to_string(&Response { result:Ok(reply) }).unwrap()})),
+    } }));
+    assert_eq!(completed.services.len(), 1, "restored references must not stay stale after the branch read");
+    assert_eq!(state.pending[&completed.services[0].token].operation["kind"], "check");
+    let mut snapshot = state.snapshot.clone().unwrap();
+    snapshot.references.push(Reference { name:"refs/tags/new-tag".into(), display:"new-tag".into(),
+        oid:"a".repeat(40), kind:ReferenceKind::Tag, current:false, upstream:None });
+    let refreshed = checked(&mut state, completed.services[0].token, Some(snapshot), None);
+    assert!(refreshed.services.is_empty());
+    assert!(!state.cached_mutable);
+    assert!(state.references.get("tags").unwrap().rows.iter().any(|row| row.id == "refs/tags/new-tag"));
+    assert_eq!(state.history_ref, "refs/heads/topic");
+}
+
 #[test]
 fn corrupt_or_incompatible_checkpoint_falls_back_without_panics() {
     let (_, saved) = seeded();

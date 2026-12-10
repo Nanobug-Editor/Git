@@ -2,6 +2,104 @@
 
 use super::*;
 
+/// Rapid pointer activation must retain only bounded reads and eventually load the last branch.
+#[test]
+fn rapid_reference_activation_coalesces_pending_reads() {
+    let mut state = State { opened: true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let mut issued = Vec::new();
+    for index in 0..100 {
+        let output = state.handle(input(PluginEvent::Ui {
+            action: "enter-reference".into(),
+            argument: json!({"pane":"local","id":format!("refs/heads/branch-{index}")}),
+        }, ""));
+        issued.extend(output.services.into_iter().map(|request| request.token));
+    }
+    assert!(issued.len() <= 2, "navigation flooded the native tool queue: {} reads", issued.len());
+    let commit = detail().commit;
+    let resumed = result(&mut state, issued[0], delta(std::slice::from_ref(&commit), vec![], false));
+    assert_eq!(operation(&resumed)["reference"], "refs/heads/branch-99");
+    result(&mut state, resumed.services[0].token, delta(std::slice::from_ref(&commit), vec![], false));
+    result(&mut state, issued[1], delta(&[], vec![], false));
+    assert_eq!(state.history_ref, "refs/heads/branch-99");
+    assert!(state.history_switch.is_none());
+    let entered = state.handle(input(PluginEvent::Ui { action:"open-commit".into(),
+        argument:json!({"pane":"history","id":commit.oid}) }, ""));
+    assert_eq!(operation(&entered)["kind"], "commit_preview");
+}
+
+/// Opening a context menu during a filter query cannot strand the history's Enter gate.
+#[test]
+fn menu_read_during_history_query_does_not_strand_activation() {
+    let mut state = State { opened:true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let query = state.handle(input(PluginEvent::Ui { action:"history-scope-apply".into(),
+        argument:json!({"scope":"all"}) }, ""));
+    assert!(state.query_request.is_some());
+    let menu = state.handle(input(PluginEvent::Ui { action:"menu".into(),
+        argument:json!({"pane":"history","id":state.history[0].oid}) }, ""));
+    assert_eq!(operation(&menu)["kind"], "menu_eligibility");
+    // A denied/failed query must still release its own gate, independent of menu bookkeeping.
+    state.handle(input(PluginEvent::ServiceResult { result:nanobug_plugin_sdk::ServiceResult {
+        token:query.services[0].token, value:Err("fixture query failed".into()),
+    } }, ""));
+    state.action("escape", &Value::Null);
+    assert!(state.query_request.is_none(), "superseded query left Enter disabled forever");
+    assert!(state.action("open-commit", &json!({"pane":"history","id":state.history[0].oid})).is_some());
+}
+
+/// Local and two-revision comparisons must resume the last selected file after queue pressure.
+#[test]
+fn queued_comparisons_resume_the_latest_local_or_tree_file() {
+    for trees in [false, true] {
+        let mut state = State { opened:true, snapshot:Some(snapshot()), ..State::default() };
+        if trees { state.start_tree_compare("b".repeat(40), "a".repeat(40)); }
+        else { state.start_local_compare("a".repeat(40)); }
+        let files = ["first.rs", "second.rs", "last.rs"].map(|path| ChangedFile {
+            path:path.into(), old_path:None, status:"M".into(),
+        }).to_vec();
+        state.receive_local_files("a".repeat(40), files);
+        let mut tokens = Vec::new();
+        for path in ["first.rs", "second.rs", "last.rs"] {
+            let output = state.handle(input(PluginEvent::Ui { action:"local-select".into(),
+                argument:json!({"pane":"local-files", "id":path}) }, ""));
+            tokens.extend(output.services.into_iter().map(|request| request.token));
+        }
+        assert_eq!(tokens.len(), 2);
+        let mut obsolete = diff();
+        obsolete.path = "first.rs".into();
+        let resumed = result(&mut state, tokens[0], Reply::Diff { diff:obsolete });
+        assert_eq!(operation(&resumed)["path"], "last.rs");
+        assert_eq!(operation(&resumed)["source"]["kind"], if trees { "trees" } else { "local" });
+        assert!(state.diff.is_none(), "obsolete content cannot replace the latest selection");
+    }
+}
+
+/// Failed admissions release loading gates but never automatically retry a rejected service.
+#[test]
+fn rejected_queued_navigation_can_be_retried_by_the_user() {
+    let mut state = State { opened:true, ..State::default() };
+    deliver(&mut state, &json!({"kind":"browse"}), browse(), None);
+    let mut tokens = Vec::new();
+    for _ in 0..3 {
+        let output = state.handle(input(PluginEvent::Ui { action:"history-scope-apply".into(),
+            argument:json!({"scope":"all"}) }, ""));
+        tokens.extend(output.services.into_iter().map(|request| request.token));
+    }
+    assert_eq!(tokens.len(), 2);
+    for token in tokens {
+        let output = state.handle(input(PluginEvent::ServiceResult { result:nanobug_plugin_sdk::ServiceResult {
+            token, value:Err("queue rejected".into()),
+        } }, ""));
+        assert!(output.services.is_empty());
+    }
+    assert!(state.query_request.is_none());
+    assert!(state.deferred_read.is_none());
+    let retry = state.handle(input(PluginEvent::Ui { action:"history-scope-apply".into(),
+        argument:json!({"scope":"all"}) }, ""));
+    assert_eq!(operation(&retry)["kind"], "query_history");
+}
+
 /// Complete the selected request through the normal epoch and publication path.
 fn result(state: &mut State, token: u32, reply: Reply) -> Output {
     state.handle(input(PluginEvent::ServiceResult { result: nanobug_plugin_sdk::ServiceResult {
@@ -14,6 +112,7 @@ fn result(state: &mut State, token: u32, reply: Reply) -> Output {
 fn operation(output: &Output) -> Value {
     assert_eq!(output.services.len(), 1);
     let (Service::RunToolInput { stdin, .. } | Service::CaptureComparison { stdin, .. }) = &output.services[0].operation else { panic!("helper operation") };
+    serde_json::from_str::<crate::protocol::Request>(stdin).expect("emitted request must match the strict helper protocol");
     serde_json::from_str::<Value>(stdin).unwrap()["operation"].clone()
 }
 

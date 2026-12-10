@@ -62,6 +62,17 @@ struct Pending {
     history_file: Option<HistoryFile>,
 }
 
+/// Navigation reads are replaceable; writes and their continuations are never coalesced.
+fn navigation_read(operation: &Value) -> bool {
+    matches!(operation["kind"].as_str(), Some("history_delta" | "query_history" | "diff"
+        | "commit_preview" | "history_preview" | "work_preview"))
+}
+
+/// Menu eligibility and host bindings do not change the accepted history/query target.
+fn auxiliary_read(operation: &Value) -> bool {
+    matches!(operation["kind"].as_str(), Some("menu_eligibility" | "bind_document" | "annotate_document"))
+}
+
 /// Exact immutable comparison requested by a historical file-tree selection.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct HistoryFile {
@@ -251,10 +262,14 @@ struct State {
     next_token: u32,
     epoch: u64,
     pending: BTreeMap<u32, Pending>,
+    /// At most two navigation reads run; a newer selection replaces this not-yet-started read.
+    deferred_read: Option<Pending>,
     /// Coalesce disk invalidations until a user gesture or its live service chain can requery.
     disk_refresh: bool,
     /// Persistent selections are separate from the native cursor and Visual mode.
     selections: BTreeMap<String, Selection>,
+    /// Large directory checks finish in bounded UI maintenance turns, preserving input order.
+    selection_jobs: work::SelectionJobs,
     /// Only successful local commits propose clearing the exact submitted draft.
     draft_edit: Option<nanobug_plugin_sdk::DraftEdit>,
     draft_revision: u64,
@@ -293,8 +308,8 @@ impl Default for State {
             files_revision: 1, published_files_revision: None, files_directories: BTreeSet::new(), diff: None, bound_paths:BTreeMap::new(),local_compare:None,comparison_base:None,preserve_strategy:"shelve".into(),update_rebase:false,review:None,rewrite:None,rewritten_selection:None,history_file: None, work_file: None,
             work_tree: work::Tree::default(),
             message: String::new(), notice: None, notice_revision: 0, published_documents: BTreeMap::new(), draft: String::new(),
-            menu: None, context_menu: None, menu_sequence: 0, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), disk_refresh: false,
-            selections: BTreeMap::new(), draft_edit: None,
+            menu: None, context_menu: None, menu_sequence: 0, menu_context: Value::Null, next_token: 1, epoch: 0, pending: BTreeMap::new(), deferred_read: None, disk_refresh: false,
+            selections: BTreeMap::new(), selection_jobs: Default::default(), draft_edit: None,
             draft_revision: 0, prompt: None, open_file: None, merge_file: None,file_operations:vec![],
             merge_revision: 0, merge_native_revision: 0, merge_expected_revision: None, merge_block: 0,
             merge_reveal: 0,
@@ -413,6 +428,19 @@ impl State {
                             self.cancel_history_switch();
                         }
                     }
+                    // A successful admitted request retains user authority for the latest read.
+                    // Stale replies release capacity without restoring their obsolete selection.
+                    if can_refresh && self.opened
+                        && self.pending.values().filter(|read| navigation_read(&read.operation)).count() < 2
+                        && self.deferred_read.as_ref().is_some_and(|read| read.epoch == self.epoch && self.deferred_read_current(read)) {
+                        operation = self.deferred_read.take().map(|read| read.operation);
+                    } else if !can_refresh && !self.pending.values().any(|read| navigation_read(&read.operation)) && self.deferred_read.take().is_some() {
+                        // A rejected service cannot authorize a retry. Release navigation gates
+                        // so the next explicit Enter/refresh can try again instead of hanging.
+                        self.query_request = None;
+                        self.cancel_history_switch();
+                        self.message = result.value.as_ref().err().cloned().unwrap_or_default();
+                    }
                 }
             }
             PluginEvent::SettingsChanged => {
@@ -448,6 +476,10 @@ impl State {
                 self.message = "已恢复上次浏览状态；请先按 r 刷新仓库，再执行写操作。".into();
                 return None;
             }
+            if self.selection_jobs.pending() && work::is_write(&operation) {
+                self.message = "文件勾选尚未完成，请稍后重试。".into();
+                return None;
+            }
             if self.recovery_required && work::is_write(&operation) {
                 self.message = "暂存区需要恢复，已暂停写操作。请按错误提示恢复 index.lock 后重新加载插件。".into();
                 return None;
@@ -467,8 +499,9 @@ impl State {
             let work_file = self.work_file.as_ref().filter(|file|
                 operation.get("kind").and_then(Value::as_str) == Some("diff") && file.operation_matches(&operation)).cloned();
             // Cursor previews do not invalidate an unrelated in-flight snapshot or parent read.
-            if history_file.is_none() && work_file.is_none() {
+            if history_file.is_none() && work_file.is_none() && !auxiliary_read(&operation) {
                 self.epoch += 1;
+                if operation["kind"] != "query_history" { self.query_request = None; }
                 if operation.get("kind").and_then(Value::as_str) != Some("history_delta") {
                     self.cancel_history_switch();
                 }
@@ -479,7 +512,15 @@ impl State {
             let mut pending_operation=operation.clone();
             if pending_operation.get("previous_draft").is_none(){pending_operation["previous_draft"]=json!(self.draft);}
             if let Some(expected)=&expected {pending_operation["_expected"]=expected.clone();}
-            self.pending.insert(token, Pending { epoch: self.epoch, operation: pending_operation, editor_revision, work_file, history_file });
+            let mut pending = Pending { epoch: self.epoch, operation: pending_operation, editor_revision, work_file, history_file };
+            if !auxiliary_read(&operation) { self.deferred_read = None; }
+            if navigation_read(&operation) && self.pending.values().filter(|read| navigation_read(&read.operation)).count() >= 2 {
+                // Unissued reads retain the wire operation, not callback-only draft metadata.
+                pending.operation = operation;
+                self.deferred_read = Some(pending);
+                return None;
+            }
+            self.pending.insert(token, pending);
             // Menu identity belongs to the pending UI request, never the strict helper protocol.
             if let Some(fields) = operation.as_object_mut() { fields.remove("menu_id"); }
             if operation["kind"]=="bind_document" {
@@ -589,6 +630,28 @@ impl State {
 
     /// Request focus only on explicit navigation, never on ordinary data refresh.
     fn focus(&mut self, pane: &str) { self.focus = pane.into(); self.focus_revision += 1; }
+
+    /// Returning from a page cancels its queued preview even when no newer read advanced the epoch.
+    fn deferred_read_current(&self, read: &Pending) -> bool {
+        match read.operation["kind"].as_str() {
+            Some("history_delta" | "query_history") => self.page == Page::History,
+            Some("commit_preview" | "history_preview") => self.page == Page::Detail,
+            Some("work_preview") => self.page == Page::Work,
+            Some("diff") => read.history_file.as_ref().is_some_and(|file|
+                self.page == Page::Detail && self.history_file.as_ref() == Some(file))
+                || read.work_file.as_ref().is_some_and(|file|
+                    self.page == Page::Work && self.work_file.as_ref() == Some(file))
+                || self.page == Page::Local && self.local_compare.as_ref().is_some_and(|comparison|
+                    read.operation["path"].as_str() == comparison.selected.as_deref()
+                        && match read.operation["source"]["kind"].as_str() {
+                            Some("local") => comparison.base.is_none() && read.operation["source"]["revision"] == comparison.revision,
+                            Some("trees") => read.operation["source"]["tip"] == comparison.revision
+                                && read.operation["source"]["base"].as_str() == comparison.base.as_deref(),
+                            _ => false,
+                        }),
+            _ => false,
+        }
+    }
 
     /// Preserve completed feedback even when a successful data callback schedules another read.
     fn publish_message(&mut self) {
@@ -861,6 +924,7 @@ impl State {
                 .result.map_err(|error| format!("{}\n{}{}", error.message, error.stderr,
                     if error.dependencies.is_empty() { String::new() } else { format!("\n需要明确选择的关联改动：{}", error.dependencies.join("、")) }))
         });
+        let successful = reply.is_ok();
         self.persist_data |= match &reply {
             Ok(Reply::Checked { snapshot, commits, .. }) => snapshot.is_some() || commits.is_some(),
             Ok(Reply::Probe { .. } | Reply::HistoryLocation{..} | Reply::MenuEligibility{..} | Reply::Choices{..}) | Err(_) => false,
@@ -1081,7 +1145,14 @@ impl State {
             Err(error) => self.message = error,
         }
         if std::mem::take(&mut self.resume_pending)&&let Some(operation)=self.resume_investigation(){return Some(operation);}
-        self.next_document_binding()
+        if let Some(binding) = self.next_document_binding() { return Some(binding); }
+        // Restored detail/branch reads refresh immutable content first. Check mutable refs and
+        // status once afterwards, without replacing the user's restored history or selection.
+        if successful && self.opened && self.cached_mutable {
+            return Some(json!({"kind":"check","snapshot_fingerprint":self.snapshot_fingerprint,
+                "reference":null,"tip":null,"limit":HISTORY_PAGE_SIZE}));
+        }
+        None
     }
 
     /// Preserve a valid browsing selection while synchronizing `snapshot` with current references.

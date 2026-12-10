@@ -205,7 +205,10 @@ fn selecting_loaded_group_discards_pending_other_parent_in_either_order() {
         assert_eq!(state.detail.as_ref().unwrap().parent, 1);
         assert!(state.diff.is_none());
         let detail = state.detail.clone().unwrap();
-        let b = select(&mut state, "history-file:0:src/b.rs");
+        let queued = action(&mut state, "files", "select", "history-file:0:src/b.rs");
+        assert!(queued.services.is_empty());
+        let resumed = response(&mut state, old, Reply::Diff { diff: diff("src/c.rs", 0) });
+        let b = resumed.services[0].token;
         assert_eq!(state.pending[&b].history_file.as_ref().unwrap().parent, 0);
         if file_first { response(&mut state, b, Reply::Diff { diff: diff("src/b.rs", 0) }); }
         response(&mut state, parent.services[0].token,

@@ -65,7 +65,9 @@ fn expanded_footer_keeps_up_to_three_next_history_rows_and_root_has_no_footer() 
         if select == "select" && open == "open-commit"));
     assert!(history.bindings.iter().any(|binding| binding.key == "DoubleClick" && binding.action == "open-commit"));
     assert!(!history.bindings.iter().any(|binding| binding.key == "Click"));
-    let merge = resolve(action(&mut state, "open-commit", "history", "merge"), &mut cache);
+    let opened = action(&mut state, "open-commit", "history", "merge");
+    let first_token = opened.services[0].token;
+    let merge = resolve(opened, &mut cache);
     assert!(rows(&merge, "history-next").iter().eq(rows(&initial, "history").slice(1..4)));
     let panel = resolve(action(&mut state, "open-commit", "history", "left"), &mut cache);
     assert!(rows(&panel, "history-summary").iter().eq(rows(&initial, "history").slice(1..2)));
@@ -77,6 +79,11 @@ fn expanded_footer_keeps_up_to_three_next_history_rows_and_root_has_no_footer() 
     assert!(footer.bindings.iter().any(|binding| binding.key == "DoubleClick" && binding.action == "open-commit"));
     assert!(!footer.bindings.iter().any(|binding| binding.key == "Click"));
     let next = action(&mut state, "open-commit", "history-next", "right");
+    assert!(next.services.is_empty());
+    let next = response(&mut state, first_token, Reply::CommitPreview {
+        detail: CommitDetail { commit:commit("merge", &["left", "right"]), parent:0, files:vec![] },
+        diff:None, diff_error:None,
+    });
     assert_eq!(operation(&next)["commit"], "right");
     assert_eq!(state.selected.get("history").map(String::as_str), Some("right"));
     let root = resolve(action(&mut state, "open-commit", "history-next", "root"), &mut cache);

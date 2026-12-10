@@ -183,6 +183,24 @@ fn viewport_end_prefetch_is_deduplicated_and_stale_events_are_ignored() {
     assert_eq!(operation(&next)["reference"], format!("{:040x}", 0));
 }
 
+/// The explicit paging key must use the same immutable-tail guard as wheel prefetch.
+#[test]
+fn history_paging_key_survives_selection_repaint_and_rejects_an_old_tail() {
+    let mut state = state();
+    let panel = select(&mut state, 0).surface.unwrap().panel.unwrap();
+    let binding = panel.panes.iter().find(|pane| pane.id == "history").unwrap()
+        .bindings.iter().find(|binding| binding.key == "L").unwrap();
+    assert!(panel.validated_pagination("history", &binding.action, &binding.argument),
+        "paging key must remain valid after a selection-only paint revision");
+    select(&mut state, 20);
+    let mut argument = binding.argument.clone(); argument["pane"] = json!("history");
+    let event = || input(PluginEvent::Ui { action: binding.action.clone(), argument: argument.clone() }, "");
+    let next = state.handle(event());
+    assert_eq!(operation(&next)["skip"], 100);
+    complete(&mut state, next.services[0].token, 100, true);
+    assert!(state.handle(event()).services.is_empty(), "the old key cannot page a different tail");
+}
+
 /// Checkpoint a real accepted-data state while keeping UI-only inputs free of large patches.
 fn persist(state: &mut State) -> BTreeMap<String, Value> {
     state.persistent_ui = true;
@@ -354,7 +372,7 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
         let reference = format!("refs/{pane}/target-{index}");
         let output = state.handle(input(PluginEvent::Ui { action: "enter-reference".into(),
             argument: json!({"pane":pane,"focus":pane,"selected":reference,"id":reference}) }, ""));
-        tokens.push(output.services[0].token);
+        tokens.extend(output.services.iter().map(|request| request.token));
         let retired = state.retired_history.as_ref().expect("one detached generation");
         assert_eq!(state.history.as_ptr(), commits_ptr);
         assert_eq!(state.history.len(), 10_000);
@@ -368,10 +386,11 @@ fn rapid_reference_switches_keep_one_retired_generation_until_a_data_callback() 
         assert!(panel.panes.iter().any(|pane| pane.id == "history"));
     }
     // Even a superseded reply releases old allocations, but never installs stale history.
-    complete(&mut state, tokens[0], 20_000, false);
+    assert_eq!(tokens.len(), 2, "obsolete reads cannot fill the host queue");
+    let resumed = complete(&mut state, tokens[0], 20_000, false);
     assert!(state.retired_history.is_none());
     assert_eq!(state.history.len(), 10_000);
-    complete(&mut state, *tokens.last().unwrap(), 30_000, false);
+    complete(&mut state, resumed.services[0].token, 30_000, false);
     assert_eq!(state.history_ref, "refs/remote/target-7");
     assert_eq!(state.history.len(), 100);
     assert_eq!(state.history[0].oid, format!("{:040x}", 30_000));

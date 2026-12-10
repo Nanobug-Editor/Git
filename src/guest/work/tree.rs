@@ -16,11 +16,15 @@ pub(in crate::guest) struct Tree {
     marks: BTreeMap<usize, ListRowState>,
     /// Parent baseline indices and full subtree file counts, computed only when geometry changes.
     parents: Vec<Option<usize>>,
+    /// Preorder subtree bounds let a check resume without rescanning paths or hidden children.
+    ends: Vec<usize>,
     totals: Vec<usize>,
     selected_counts: Vec<usize>,
     whole_counts: Vec<usize>,
     /// Source offsets avoid scanning the repository list for a single s key.
     pub file_indices: HashMap<String, usize>,
+    /// First file in visible tree order, derived with repository data rather than each entry key.
+    pub first_file: Option<usize>,
     /// Only differences since the last view publication, including explicit removals.
     delta: BTreeMap<usize, nanobug_plugin_sdk::ui::Property<ListRowState>>,
 }
@@ -43,6 +47,8 @@ impl Tree {
                 }));
         }
         self.indices = self.all.iter().enumerate().map(|(index, row)| (row.id.clone(), index)).collect();
+        self.first_file = self.all.iter().find(|row| row.expanded.is_none())
+            .and_then(|row| self.file_indices.get(&row.id)).copied();
         self.directories = self.all.iter().filter(|row| row.expanded.is_some()).map(|row| row.id.clone()).collect();
         self.parents.clear();
         self.totals.clear();
@@ -56,6 +62,10 @@ impl Tree {
         }
         for index in (0..self.all.len()).rev() {
             if let Some(parent) = self.parents[index] { self.totals[parent] += self.totals[index]; }
+        }
+        self.ends = (1..=self.all.len()).collect();
+        for index in (0..self.all.len()).rev() {
+            if let Some(parent) = self.parents[index] { self.ends[parent] = self.ends[parent].max(self.ends[index]); }
         }
         self.revision += 1;
         self.update_marks(selections);
@@ -134,10 +144,23 @@ impl Tree {
     }
     pub fn take_delta(&mut self) -> BTreeMap<usize, nanobug_plugin_sdk::ui::Property<ListRowState>> { std::mem::take(&mut self.delta) }
 
+    /// S on a file addresses its parent; a directory check includes every collapsed descendant.
+    pub fn check_range(&self, row: &str, directory: bool) -> Option<(usize, usize, bool)> {
+        let mut index = *self.indices.get(row)?;
+        if directory && self.all[index].expanded.is_none() { index = self.parents[index]?; }
+        Some((index, self.ends[index], self.totals[index] > 0 && self.whole_counts[index] == self.totals[index]))
+    }
+
     /// Group IDs retain compatibility with older navigation checkpoints.
+    #[cfg(test)]
     pub fn snapshot(&self, collapsed: &BTreeSet<String>) -> ListSnapshot {
+        self.snapshot_with_marks(collapsed, false)
+    }
+
+    /// Negotiated publishers already own the sparse marks; navigation only supplies their delta.
+    pub fn snapshot_with_marks(&self, collapsed: &BTreeSet<String>, retained: bool) -> ListSnapshot {
         ListSnapshot { revision: self.revision, retain_rows: self.published == Some(self.revision),
-            row_states: self.marks.clone(),
+            row_states: if retained && self.published == Some(self.revision) { BTreeMap::new() } else { self.marks.clone() },
             collapsed: collapsed.iter().map(|id| if matches!(id.as_str(), "unstaged" | "staged") {
                 format!("group:{id}")
             } else { id.clone() }).filter(|id| self.directories.contains(id)).collect(), ..Default::default() }

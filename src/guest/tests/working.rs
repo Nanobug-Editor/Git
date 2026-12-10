@@ -112,6 +112,28 @@ fn entry_previews_first_file_and_escape_walks_back_to_draft() {
     assert!(!state.opened);
 }
 
+/// Late metadata must preserve a directory cursor, collapsed children and the next s target.
+#[test]
+fn delayed_work_snapshot_preserves_directory_cursor_and_recursive_marks() {
+    for directory in ["file-dir:unstaged:src", "group:unstaged"] {
+        let mut state = state();
+        let opened = enter(&mut state);
+        action(&mut state, "work-files", "select", directory);
+        action(&mut state, "work-files", "check-file", directory);
+        action(&mut state, "work-files", "open-working-file", directory);
+        let collapsed = state.collapsed.clone();
+        let selections = state.selections.len();
+        response(&mut state, opened.services[0].token, Reply::WorkPreview {
+            snapshot: repository(), diff: Some(diff("src/a.rs")), diff_error: None, message: String::new() });
+        assert_eq!(state.selected["work-files"], directory, "late snapshots must not move the user's directory cursor");
+        assert_eq!(state.collapsed, collapsed);
+        assert_eq!(state.selections.len(), selections);
+        assert_eq!(state.diff.as_ref().unwrap().path, "src/a.rs");
+        action(&mut state, "work-files", "check-file", directory);
+        assert!(state.selections.is_empty(), "the next s must toggle the same whole subtree off");
+    }
+}
+
 /// Repeated movement reuses identical reads; newer navigation does not await an obsolete file.
 #[test]
 fn rapid_cursor_previews_reuse_identical_reads_and_ignore_obsolete_text_and_errors() {
@@ -124,7 +146,8 @@ fn rapid_cursor_previews_reuse_identical_reads_and_ignore_obsolete_text_and_erro
     assert!(action(&mut state, "work-files", "select", "unstaged:src/a.rs").services.is_empty());
     let middle = action(&mut state, "work-files", "select", "unstaged:src/nested/b.rs");
     let latest = action(&mut state, "work-files", "select", "unstaged:src/z.rs");
-    assert!(response(&mut state, first.services[0].token, Reply::Diff { diff: diff("src/a.rs") }).services.is_empty());
+    assert!(latest.services.is_empty(), "the last selection waits for bounded read capacity");
+    let latest = response(&mut state, first.services[0].token, Reply::Diff { diff: diff("src/a.rs") });
     assert!(state.diff.is_none());
     assert_eq!(operation(&latest)["path"], "src/z.rs");
     action(&mut state, "work-files", "select", "file-dir:unstaged:src");

@@ -10,7 +10,7 @@ key = "J"
 action = "history-jump"
 [[bindings]]
 key = "L"
-action = "more-history"
+action = "history-reach-end"
 [[bindings]]
 key = "O"
 action = "history-graph"

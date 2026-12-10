@@ -10,6 +10,68 @@ fn granted(event: PluginEvent, handle: SurfaceHandle) -> Input {
     value
 }
 
+/// Drive host receipts and finite UI slices without another key being needed to refresh marks.
+fn settle(state: &mut State, store: &mut SceneStore, handle: SurfaceHandle, output: Output) {
+    let mut outputs = std::collections::VecDeque::from([output]);
+    let mut turns = 0;
+    while let Some(output) = outputs.pop_front() {
+        turns += 1;
+        assert!(turns < 2048, "checkbox update did not settle");
+        assert!(output.message.is_empty(), "{}", output.message);
+        assert!(output.services.is_empty());
+        if let Some(publication) = output.ui {
+            if state.opened && state.page == Page::Work {
+                assert!(publication.transaction.resources.is_empty(), "checks must retain the row baseline");
+            }
+            let receipt = store.apply(OwnerContext::new(42, 1), &publication.transaction);
+            assert!(matches!(receipt, UiReceipt::Accepted { .. }), "{receipt:?}");
+            outputs.push_back(state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle)));
+        }
+        if output.ui_maintenance && outputs.is_empty() {
+            outputs.push_back(state.handle(granted(PluginEvent::UiPublication { notice:Notice::Maintenance }, handle)));
+        }
+    }
+}
+
+#[test]
+fn pending_directory_checks_keep_toggle_order_and_never_reopen_on_close() {
+    let mut snapshot = snapshot();
+    snapshot.files = (0..160).map(|index| PendingFile { path:format!("src/nested/file{index:04}.rs"),
+        status:"M".into(), source:DiffSource::Unstaged, version:"v1".into() }).collect();
+    let mut state = State { opened:true, page:Page::Work, section:"commit".into(), commit_expanded:true, ..Default::default() };
+    state.update_snapshot(snapshot);
+    let owner = OwnerContext::new(42, 1);
+    let mut store = SceneStore::default();
+    let handle = store.open(owner, 1).unwrap();
+    let initial = state.handle(granted(PluginEvent::Open, handle));
+    let receipt = store.apply(owner, &initial.ui.unwrap().transaction);
+    state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle));
+    let check = || PluginEvent::Ui { action:"check-file".into(), argument:json!({"pane":"work-files","id":"group:unstaged"}) };
+    let first = state.handle(granted(check(), handle));
+    let receipt = store.apply(owner, &first.ui.unwrap().transaction);
+    state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle));
+    assert!(state.selection_jobs.pending());
+    let panel = state.panel();
+    let Content::Buttons { items } = &panel.panes.iter().find(|pane| pane.id == "commit-buttons").unwrap().content else { panic!() };
+    assert!(items.iter().all(|button| button.disabled), "partial batch must not become a partial commit");
+    let commit = state.handle(granted(PluginEvent::Ui { action:"commit".into(), argument:json!({"pane":"commit"}) }, handle));
+    assert!(commit.services.is_empty());
+    if let Some(publication) = commit.ui {
+        let receipt = store.apply(owner, &publication.transaction);
+        state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle));
+    }
+    let second = state.handle(granted(check(), handle));
+    if let Some(publication) = second.ui {
+        let receipt = store.apply(owner, &publication.transaction);
+        state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle));
+    }
+    let closed = state.handle(granted(PluginEvent::Ui { action:"close".into(), argument:json!({"pane":"work-files"}) }, handle));
+    settle(&mut state, &mut store, handle, closed);
+    assert!(!state.opened);
+    assert!(!state.selection_jobs.pending());
+    assert!(state.selections.is_empty(), "two ordered toggles must cancel, even when q intervenes");
+}
+
 #[test]
 fn git_state_patches_bound_single_file_work_and_toggle_folded_directories() {
     for count in [100, 2800, 10_000] {
@@ -57,12 +119,12 @@ fn git_state_patches_bound_single_file_work_and_toggle_folded_directories() {
             state.collapsed.insert("file-dir:unstaged:d0".into());
             for selected in [true, false] {
                 let output = state.handle(granted(PluginEvent::Ui { action:"check-file".into(), argument:json!({"pane":"work-files","id":"file-dir:unstaged:d0"}) }, handle));
-                assert!(output.message.is_empty(), "{}", output.message);
+                settle(&mut state, &mut store, handle, output);
                 assert_eq!(state.selections.len(), if selected { count } else { 0 });
-                let publication = output.ui.unwrap();
-                let receipt = store.apply(owner, &publication.transaction);
-                assert!(matches!(receipt, UiReceipt::Accepted { .. }), "{receipt:?}");
-                state.handle(granted(PluginEvent::UiPublication { notice:Notice::Receipt { receipt } }, handle));
+                let panel = adapter.prepare(store.surface(owner, handle).unwrap()).unwrap();
+                let Content::List { rows, .. } = &panel.panes.iter().find(|pane| pane.id == "work-files").unwrap().content else { panic!() };
+                assert!(rows.iter().enumerate().filter(|(_, row)| row.id.starts_with("unstaged:")).all(|(index, row)|
+                    panel.row("work-files", index, row).checkbox == Some(if selected { panel::CheckState::Checked } else { panel::CheckState::Unchecked })));
             }
         }
     }

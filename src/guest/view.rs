@@ -33,8 +33,8 @@ impl State {
             let node = if id == "commit" && self.commit_expanded {
                 panes.push(Pane { id: "commit-buttons".into(), title: String::new(), on_focus: None,
                     content: Content::Buttons { items: vec![
-                        MenuItem { label: "提交(&C)".into(), action: "commit".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() },
-                        MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selections.is_empty() || self.draft.trim().is_empty() || self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) },
+                        MenuItem { label: "提交(&C)".into(), action: "commit".into(), argument: Value::Null, disabled: self.recovery_required || self.selection_jobs.pending() || self.selections.is_empty() || self.draft.trim().is_empty() },
+                        MenuItem { label: "提交并推送(&P)".into(), action: "commit-push".into(), argument: Value::Null, disabled: self.recovery_required || self.selection_jobs.pending() || self.selections.is_empty() || self.draft.trim().is_empty() || self.snapshot.as_ref().is_some_and(|snapshot|snapshot.merge.is_some()) },
                     ] }, bindings: vec![] });
                 Layout::PaneWithFooter { id: id.into(), footer: "commit-buttons".into(), rows: 2 }
             } else { leaf(id) };
@@ -62,7 +62,7 @@ impl State {
         if self.page==Page::Local && !overlay && let Some(comparison)=&self.local_compare {list_snapshots.insert("local-files".into(),comparison.snapshot(&self.collapsed));}
         if self.page==Page::Revision && !overlay && let Some(tree)=&self.revision_tree {list_snapshots.insert("revision-tree".into(),tree.snapshot());}
         if self.work_tree.ready {
-            list_snapshots.insert("work-files".into(), self.work_tree.snapshot(&self.collapsed));
+            list_snapshots.insert("work-files".into(), self.work_tree.snapshot_with_marks(&self.collapsed, self.publication.is_some()));
         }
         if !overlay && self.page == Page::Detail && self.detail.is_some() {
             list_snapshots.insert("files".into(), ListSnapshot {
@@ -284,7 +284,15 @@ impl State {
         if pane == "history" {
             #[derive(serde::Deserialize)]struct HistoryBindings {bindings:Vec<KeyBinding>}
             static KEYS:std::sync::OnceLock<Vec<KeyBinding>>=std::sync::OnceLock::new();
-            bindings.extend(KEYS.get_or_init(||toml::from_str::<HistoryBindings>(include_str!("../../history-keymap.toml")).expect("history keymap").bindings).iter().cloned());
+            bindings.extend(KEYS.get_or_init(||toml::from_str::<HistoryBindings>(include_str!("../../history-keymap.toml")).expect("history keymap").bindings).iter().cloned().map(|mut binding| {
+                // Keyboard pagination shares the wheel's immutable-tail identity so a
+                // selection repaint cannot silently discard a queued load-more key.
+                if binding.action == "history-reach-end" {
+                    let (loaded, last_id) = self.history_display_frontier();
+                    binding.argument = json!({"loaded":loaded,"last_id":last_id});
+                }
+                binding
+            }));
         }
         if matches!(pane, "history" | "history-next") {
             bindings.push(KeyBinding { key: "DoubleClick".into(), action: "open-commit".into(), argument: Value::Null });
