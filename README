@@ -1,0 +1,24 @@
+# Git for Nanobug
+
+Browse commits, compare revisions and choose which changes to commit without leaving your project.
+
+## Inspect a change
+
+Open a Git working tree and press `Space g g` in Normal mode. Select a commit, choose a changed file and press `Enter` to see the diff. Press `Alt+z` in a comparison pane to expand or collapse unchanged lines. Use `Esc` to go back.
+
+## Trace a line
+
+- `Space g h` opens the Git history of the current file.
+- `Space g l` follows the current line or a visual selection through earlier revisions.
+- `Space g b` toggles Git Blame. Use `Space g a` to investigate the commit behind the current line.
+- `Space g j` locates a commit in the history.
+
+File history, line history and Blame are also available from the editor context menu.
+
+## Prepare a commit
+
+Review the working tree diff, select the changes you want to include and enter a commit message. Moving the cursor alone does not select a file for commit. Check the selected files before confirming.
+
+## Set up Git
+
+In the plugin settings, select the installed Git executable or use automatic detection. The Windows package includes the Nanobug helper. Git runs locally and requires a trusted project. Use `:trust` to review the current setting.

@@ -550,7 +550,7 @@ impl State {
             Some(ServiceRequest {token,operation:if save_first {
                 Service::RunRepositoryTool {root:self.snapshot.as_ref().map_or(String::new(),|snapshot|snapshot.root.clone()),
                     tool:"git-helper".into(),args:vec![],stdin,operation_id_field:"/operation/plan/id".into()}
-            }else if capture{Service::CaptureComparison{tool:"git-helper".into(),args:vec!["--host-comparison".into()],stdin,pair_pointer:"/result/Ok/diff".into()}}
+            }else if capture{Service::CaptureComparison{tool:"git-helper".into(),args:vec!["--host-comparison".into()],stdin,pair_pointer:"/sources".into()}}
             else{Service::RunToolInput {tool:"git-helper".into(),args:vec![],stdin}}})
         }).collect();
         let ui_state = self.checkpoint_patch();
@@ -919,7 +919,7 @@ impl State {
             if value.get("code").and_then(Value::as_i64) != Some(0) || value.get("truncated").and_then(Value::as_bool) != Some(false) {
                 return Err(format!("Git helper 执行失败或输出超限：{}", value.get("stderr").and_then(Value::as_str).unwrap_or("未收到完整结果")));
             }
-            serde_json::from_str::<Response>(value.get("stdout").and_then(Value::as_str).unwrap_or(""))
+            Response::read_tool(value.get("stdout").and_then(Value::as_str).unwrap_or(""))
                 .map_err(|error| format!("Git 返回无效结果：{error}"))?
                 .result.map_err(|error| format!("{}\n{}{}", error.message, error.stderr,
                     if error.dependencies.is_empty() { String::new() } else { format!("\n需要明确选择的关联改动：{}", error.dependencies.join("、")) }))

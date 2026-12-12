@@ -210,7 +210,7 @@ dependencies = [
 
 [[package]]
 name = "nanobug-git-plugin"
-version = "0.1.47"
+version = "0.1.49"
 dependencies = [
  "anyhow",
  "nanobug-change-store",

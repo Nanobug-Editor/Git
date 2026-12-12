@@ -1,6 +1,6 @@
 name = "Git"
 id = "git"
-version = "0.1.47"
+version = "0.1.49"
 description = "Native Git history, selective commits and three-way merge resolution."
 permissions = ["read_project", "read_document", "edit_document", "change_files", "run_tool"]
 keymaps = "keymaps.toml"
@@ -62,7 +62,7 @@ contexts = ["editor_normal", "editor_visual"]
 title = "Git program"
 default = ""
 description = "Select the installed Git executable or detect it once."
-executable = { name = "git", version_args = ["--version"], version_prefix = "git version " }
+executable = { name = "git", version_args = ["--version"], version_prefix = "git version ", windows_search = { directories = ["Git/cmd", "Programs/Git/cmd"] } }
 
 [tools.git]
 path_setting = "git-path"
@@ -74,6 +74,11 @@ description = "Shelf preserves tracked text and binary changes. Turn off to use 
 
 [tools.git-helper]
 executable = "nanobug-git-helper.exe"
+
+[tools.git-helper.repository]
+marker = ".git"
+missing_marker = "Repository root has no Git metadata"
+save_failure = "保存未完成，Git 操作未执行："
 
 [settings.update-with-rebase]
 title = "Update with rebase (off: merge)"

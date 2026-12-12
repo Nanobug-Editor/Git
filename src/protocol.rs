@@ -818,16 +818,8 @@ pub struct FileDiff {
     pub changes: Vec<Change>,
 }
 
-/// A replacement is one selectable unit; an insertion/deletion enumerates individual line IDs lazily.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ChangeRun {
-    pub first: usize,
-    pub old_start: usize,
-    pub old_end: usize,
-    pub new_start: usize,
-    pub new_end: usize,
-    pub kind: ChangeKind,
-}
+mod capture;
+pub use nanobug_plugin_sdk::comparison::ChangeRun;
 
 impl FileDiff {
     /// Iterate stable canonical changes without allocating one record for each added/deleted line.

@@ -24,7 +24,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let request = serde_json::from_slice(&bytes)?;
     if capture {
         let response=nanobug_git_plugin::repository::execute_comparison(&std::env::current_dir()?,request);
-        serde_json::to_writer(std::io::stdout().lock(),&response)?;return Ok(());
+        response.write_capture(std::io::stdout().lock())?;return Ok(());
     }
     let response = nanobug_git_plugin::repository::execute(&std::env::current_dir()?, request);
     let bytes = response.encode_bounded()?;
