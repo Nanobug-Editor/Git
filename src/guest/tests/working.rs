@@ -161,6 +161,34 @@ fn rapid_cursor_previews_reuse_identical_reads_and_ignore_obsolete_text_and_erro
     assert!(state.diff.is_none(), "closed panels must not accept late content");
 }
 
+#[test]
+fn legacy_bulk_selection_publishes_complete_marks_without_pending_deltas() {
+    let mut snapshot = repository();
+    snapshot.files.extend((0..200).map(|index| PendingFile {
+        path: format!("src/nested/file-{index}.rs"),
+        status: "M".into(),
+        source: DiffSource::Unstaged,
+        version: "v1".into(),
+    }));
+    let mut state = State { opened: true, ..State::default() };
+    state.update_snapshot(snapshot);
+    enter(&mut state);
+    action(&mut state, "work-files", "check-file", "staged:src/a.rs");
+    for checked in [true, false] {
+        let output = action(&mut state, "work-files", "check-directory", "group:unstaged");
+        let panel = output.surface.unwrap().panel.unwrap();
+        let marks = &panel.list_snapshots["work-files"].row_states;
+        for id in ["group:unstaged", "file-dir:unstaged:src/nested", "unstaged:src/nested/file-199.rs"] {
+            let index = state.work_tree.indices[id];
+            assert_eq!(marks.get(&index).and_then(|row| row.checkbox.as_ref()),
+                checked.then_some(&panel::CheckState::Checked));
+        }
+        assert!(state.selections.contains_key("staged:src/a.rs"));
+        assert!(state.work_tree.take_delta().is_empty());
+        assert!(!output.ui_maintenance);
+    }
+}
+
 /// Three-state controls and commit availability follow s/S, including collapsed descendants.
 #[test]
 fn commit_marks_are_recursive_side_specific_and_drive_buttons() {

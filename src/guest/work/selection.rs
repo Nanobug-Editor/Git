@@ -61,7 +61,13 @@ impl State {
             return;
         }
         let changed = self.toggle_directory_selection(row);
-        self.work_tree.update_changed(&self.selections, &changed);
+        if self.publication.is_none() && changed.len() > ROWS_PER_TURN {
+            // Legacy panels send all marks in one snapshot. Aggregate each parent once
+            // and avoid building per-row deltas that this host cannot consume.
+            self.work_tree.update_marks(&self.selections);
+        } else {
+            self.work_tree.update_changed(&self.selections, &changed);
+        }
     }
 
     /// One bounded slice; later toggles are resolved after earlier toggles have fully settled.
