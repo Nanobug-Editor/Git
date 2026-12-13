@@ -1,7 +1,8 @@
 //! Expanded history keeps real adjacent rows around details and preserves the paged list baseline.
 
 use super::*;
-use nanobug_plugin_sdk::panel::{Layout, ListSnapshotCache, Panel};
+use nanobug_plugin_sdk::panel::{Layout, Panel};
+use nanobug_ui_model::panel::ListSnapshotCache;
 
 /// Build a history fixture with explicit ancestry, independent of its displayed next row.
 fn commit(id: &str, parents: &[&str]) -> Commit {

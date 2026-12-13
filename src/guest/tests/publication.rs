@@ -1,7 +1,8 @@
 //! Actual Git business actions publish sparse UI transactions across the public model boundary.
 use super::*;
 use nanobug_plugin_sdk::ui::*;
-use nanobug_plugin_sdk::panel::{NativeResourceAdapter, Content};
+use nanobug_plugin_sdk::panel::Content;
+use nanobug_ui_model::{OwnerContext, SceneStore, panel::NativeResourceAdapter};
 use nanobug_plugin_sdk::panel;
 
 fn granted(event: PluginEvent, handle: SurfaceHandle) -> Input {

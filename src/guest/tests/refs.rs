@@ -1,7 +1,8 @@
 //! Reference snapshots keep tree navigation cheap without sharing stale host baselines.
 
 use super::*;
-use nanobug_plugin_sdk::panel::{ListSnapshotCache, Panel};
+use nanobug_plugin_sdk::panel::Panel;
+use nanobug_ui_model::panel::ListSnapshotCache;
 
 /// Include nested branch folders and a slash-bearing tag to exercise their distinct tree rules.
 fn fixture(root: &str) -> Snapshot {

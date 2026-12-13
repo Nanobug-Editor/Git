@@ -385,7 +385,7 @@ fn history_snapshot_survives_branch_prompt_edit_and_cancel() {
             author: "Author".into(), time: "2026-12-02 20:00:00".into(), references: String::new(), parents: vec![] }],
         ..State::default() };
     state.history_graph = graph::rows(&state.history).unwrap();
-    let mut cache = nanobug_plugin_sdk::panel::ListSnapshotCache::default();
+    let mut cache = nanobug_ui_model::panel::ListSnapshotCache::default();
     for (action, argument, prompted) in [
         ("select", json!({"pane":"history","id":"root"}), false),
         ("branch-name", json!({"title":"创建分支","text":"", "operation":{"kind":"create_branch"},"field":"name"}), true),

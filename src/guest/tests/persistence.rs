@@ -350,7 +350,7 @@ fn immutable_diff_restores_complete_once_then_retains_documents_on_open() {
     let panel = output.surface.unwrap().panel.unwrap();
     assert!(!panel.list_snapshots["files"].retain_rows);
     assert!(restored.files_directories.contains("history-dir:src"));
-    let mut cache = panel::ListSnapshotCache::default();
+    let mut cache = nanobug_ui_model::panel::ListSnapshotCache::default();
     // The host keeps checkpoint-enabled baselines even when cold Open publishes a closed panel.
     let mut baseline = panel.clone();
     baseline.closed = false;

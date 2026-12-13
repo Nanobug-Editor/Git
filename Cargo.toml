@@ -26,6 +26,7 @@ nanobug-change-store = { path = "../nanobug/crates/change_store" }
 
 
 [dev-dependencies]
+nanobug-ui-model = { path = "../nanobug/crates/ui_model" }
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [profile.release]

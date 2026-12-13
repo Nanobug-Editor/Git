@@ -106,7 +106,7 @@ fn selecting_previews_enter_reuses_pending_and_escape_walks_out_without_late_foc
 #[test]
 fn changed_file_tree_reuses_immutable_rows_and_filters_old_directory_folds() {
     let mut state = state();
-    let mut cache = panel::ListSnapshotCache::default();
+    let mut cache = nanobug_ui_model::panel::ListSnapshotCache::default();
     let mut first = action(&mut state, "files", "select", "src/a.rs").surface.unwrap().panel.unwrap();
     let revision = first.list_snapshots["files"].revision;
     assert!(!first.list_snapshots["files"].retain_rows);

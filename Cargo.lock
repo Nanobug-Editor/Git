@@ -216,6 +216,7 @@ dependencies = [
  "nanobug-change-store",
  "nanobug-comparison",
  "nanobug-plugin-sdk",
+ "nanobug-ui-model",
  "serde",
  "serde_json",
  "sha2",
